@@ -31,6 +31,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.glfw.GLFW;
 
@@ -60,10 +61,10 @@ public class ExampleModClient implements ClientModInitializer {
             Items.DIAMOND, Items.EMERALD, Items.GOLD_INGOT, Items.IRON_INGOT,
             Items.AMETHYST_SHARD, Items.LARGE_AMETHYST_BUD, Items.AMETHYST_CLUSTER, Items.AMETHYST_BLOCK};
 
-    static final int BLOCK_BUDGET = 64;
-    static final int RESERVE_SLOTS = 1;
-    static final int TAKE_BLOCK_STACKS = 2;
-    static final int TAKE_SHULKERS = 3;
+    static final int BLOCK_BUDGET = 64;      // villager 1 da bir borishda maydalanadigan block soni
+    static final int RESERVE_SLOTS = 2;      // inventarda doim bo'sh qoladigan slot soni
+    static final int TAKE_BLOCK_STACKS = 2;  // omborxonadan bir marta olinadigan block stak soni
+    static final int TAKE_SHULKERS = 3;      // omborxonadan bir marta olinadigan shulker soni
 
     static KeyMapping toggleKey, menuKey;
     static boolean running = false;
@@ -73,30 +74,37 @@ public class ExampleModClient implements ClientModInitializer {
     static int sigBefore = 0;
     static double[] curTarget = new double[3];
 
-    static final int SS_CMD = 0, SS_WAIT_TEAM = 1, SS_TAKE = 2, SS_OPEN_EC = 3,
-            SS_SHULKER = 4, SS_SH_WAIT = 5, SS_SH_TAKE = 6, SS_DONE = 7;
-    static int sst = SS_CMD, src = 0, takeWait = 0, takenStacks = 0, shTaken = 0;
-    static int shIdx = -1, shSel = 0;
-    static boolean shSwapped = false;
-    static Set<Integer> shTried = new HashSet<>();
+    // ombor bosqichlari
+    static final int SS_CMD = 0, SS_WAIT_TEAM = 1, SS_TAKE = 2, SS_OPEN_EC = 3, SS_FIND_SH = 4,
+            SS_EQUIP = 5, SS_SH_WAIT = 6, SS_SH_TAKE = 7, SS_UNEQUIP = 8, SS_REOPEN = 9,
+            SS_PUT = 10, SS_DONE = 11;
+    static int sst = SS_CMD, src = 0, takeWait = 0, takenStacks = 0;
+    static int shChestSlot = -1, shInv = -1, prevSel = 0, putState = 0;
+    static boolean shSwapped = false, gotBlocks = false;
+    static Set<Integer> shChestTried = new HashSet<>();
+    static Set<Integer> shPre = new HashSet<>();
 
+    // yurish
     static List<double[]> route = new ArrayList<>();
     static int routeIdx = 0, walkTicks = 0, blockTicks = 0, avoidDir = 0, avoidTicks = 0, clearCount = 0;
     static int lootTicks = 0, lootDetours = 0;
     static boolean flipped = false;
     static Set<Integer> ignored = new HashSet<>();
 
+    // o'rganilgan yo'llar
     static Map<Integer, List<double[]>> learned = new HashMap<>();
     static List<double[]> rec = new ArrayList<>();
     static int helpTick = 0;
 
+    // trade
     static int ti = 0, ph = 0, wait = 0, pending = 0, budget = 0, poll = 0;
     static boolean spaceFull = false;
     static boolean did = false, passProgress = false;
 
+    // ---------- yordamchi ----------
     static void msg(String s) {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player != null) mc.player.displayClientMessage(Component.literal(s), true);
+        if (mc.player != null) mc.player.displayClientMessage(Component.literal(s), true); // ortada
     }
 
     static void stopKeys(Minecraft mc) {
@@ -136,6 +144,7 @@ public class ExampleModClient implements ClientModInitializer {
         return sum;
     }
 
+    // Shu itemdan inventarga nechtasi sig'adi (RESERVE_SLOTS ta bo'sh slot doim qoladi)
     static int room(Minecraft mc, ItemStack proto) {
         int max = proto.getMaxStackSize();
         int r = 0;
@@ -174,11 +183,12 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     static boolean hasWork(Minecraft mc, int s) {
-        if (s == 0) return count(mc, BLOCKS) > 0;
-        if (s == 1) return count(mc, RAWS) > 0;
+        if (s == 0) return count(mc, BLOCKS) > 0 && room(mc, new ItemStack(Items.DIAMOND)) >= 9;
+        if (s == 1) return count(mc, RAWS) > 0 && room(mc, new ItemStack(SHARD)) >= 6;
         return count(mc, SHARD) >= 32 || count(mc, COMPREST) >= 32 || count(mc, SUPER) >= 32;
     }
-        // Keyingi villager: avval oxiriga yaqin (crystal, comprest), keyin block. O'zini ketma-ket tanlamaydi.
+
+    // Keyingi villager: avval oxiriga yaqin (crystal, comprest), keyin block. O'zini ketma-ket tanlamaydi.
     static int pickNext(Minecraft mc, int last) {
         int[] order = {1, 2, 0};
         for (int s : order) {
@@ -242,8 +252,7 @@ public class ExampleModClient implements ClientModInitializer {
         }
         return best;
     }
-
-    // Nuqtaga silliq qarash. Qarab bo'lsa true
+        // Nuqtaga silliq qarash. Qarab bo'lsa true
     static boolean lookAtPoint(Minecraft mc, double x, double y, double z, float step) {
         Vec3 eye = mc.player.getEyePosition();
         double dx = x - eye.x;
@@ -360,13 +369,13 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
         ignored.clear();
-        shTried.clear();
+        shChestTried.clear();
         curLoc = -1;
         running = true;
         msg("AutoTrade: YONDI");
         int first = pickNext(mc, -1);
         if (first >= 0) goTo(mc, first);
-        else beginStorage(mc);
+        else noWork(mc);
     }
 
     static void stop(String why) {
@@ -393,24 +402,32 @@ public class ExampleModClient implements ClientModInitializer {
         }
         int next = pickNext(mc, station);
         if (next >= 0) goTo(mc, next);
-        else beginStorage(mc);
-                          }
-        // ---------- ombor ----------
+        else noWork(mc);
+    }
+
+    // ---------- ombor ----------
+    static void noWork(Minecraft mc) {
+        if (count(mc, BLOCKS) > 0 || count(mc, RAWS) > 0) {
+            stop("inventarda joy yo'q");
+            return;
+        }
+        beginStorage(mc);
+    }
+
     static void beginStorage(Minecraft mc) {
         state = STORAGE;
         sst = SS_CMD;
         src = 0;
         t = 0;
         takenStacks = 0;
-        shTaken = 0;
-        shTried.clear();
+        shChestTried.clear();
         msg("Block qolmadi: /team echest");
     }
 
     static void afterStorage(Minecraft mc) {
         int first = pickNext(mc, -1);
         if (first < 0) {
-            stop("blok topilmadi");
+            stop("blok topilmadi yoki joy yo'q");
             return;
         }
         goTo(mc, first);
@@ -424,7 +441,7 @@ public class ExampleModClient implements ClientModInitializer {
         }
         src = 1;
         takenStacks = 0;
-        shTaken = 0;
+        shChestTried.clear();
         sst = SS_OPEN_EC;
         t = 0;
         msg("-> Enderchest");
@@ -433,6 +450,11 @@ public class ExampleModClient implements ClientModInitializer {
 
     static int menuSlot(int invIndex) {
         return invIndex < 9 ? 36 + invIndex : invIndex;
+    }
+
+    // sandiq oynasida inventar slotining indeksi
+    static int menuIndexOfInv(int cs, int invIndex) {
+        return invIndex >= 9 ? cs + (invIndex - 9) : cs + 27 + invIndex;
     }
 
     static void swapInv(Minecraft mc, int invIndex, int hotbar) {
@@ -455,31 +477,22 @@ public class ExampleModClient implements ClientModInitializer {
 
     static int findShulkerSlot(AbstractContainerMenu menu, int cs) {
         for (int i = 0; i < cs; i++) {
+            if (shChestTried.contains(i)) continue;
             if (isShulker(menu.getSlot(i).getItem())) return i;
         }
         return -1;
     }
 
-    static int findShulkerInv(Minecraft mc) {
-        for (int i = 0; i < 36; i++) {
-            if (shTried.contains(i)) continue;
-            if (isShulker(mc.player.getInventory().getItem(i))) return i;
-        }
-        return -1;
-    }
-
-    // -1: davom etmoqda, 0: tugadi (blok olinmadi), 1: tugadi (blok olindi)
-    static int takeStep(Minecraft mc, boolean shulkersToo) {
+    // Ochiq oynadan blocklarni olish. -1: davom, 0: block yo'q, 1: block olindi
+    static int takeBlocks(Minecraft mc) {
         if (!isContainerScreen(mc)) return 0;
         AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
         int cs = menu.slots.size() - 36;
         if (cs <= 0) return 0;
-
         if (takeWait > 0) {
             takeWait--;
             return -1;
         }
-
         if (takenStacks < TAKE_BLOCK_STACKS) {
             int idx = findBlockSlot(menu, cs);
             if (idx >= 0 && room(mc, menu.getSlot(idx).getItem()) > 0) {
@@ -489,19 +502,37 @@ public class ExampleModClient implements ClientModInitializer {
                 return -1;
             }
         }
+        return takenStacks > 0 ? 1 : 0;
+    }
 
-        if (takenStacks > 0) return 1;
-
-        if (shulkersToo && shTaken < TAKE_SHULKERS) {
-            int idx = findShulkerSlot(menu, cs);
-            if (idx >= 0 && room(mc, menu.getSlot(idx).getItem()) > 0) {
-                mc.gameMode.handleInventoryMouseClick(menu.containerId, idx, 0, ClickType.QUICK_MOVE, mc.player);
-                shTaken++;
-                takeWait = 2;
-                return -1;
-            }
+    // Enderchest blokiga qarab, haqiqiy nishon (crosshair) orqali o'ng tugma bosish
+    static void openEcStep(Minecraft mc) {
+                if (mc.screen != null) return;
+        stopKeys(mc);
+        t++;
+        if (t > 260) {
+            stop("enderchest ochilmadi");
+            return;
         }
-        return 0;
+        BlockPos bp = findEnderChest(mc);
+        if (bp == null) {
+            if (t > 40) stop("enderchest topilmadi");
+            return;
+        }
+        Vec3 c = Vec3.atCenterOf(bp);
+        boolean aimed = lookAtPoint(mc, c.x, c.y, c.z, 5f);
+        if (!aimed || t % 6 != 0) return;
+        BlockHitResult hit = null;
+        if (mc.hitResult instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK
+                && mc.level.getBlockState(bhr.getBlockPos()).is(Blocks.ENDER_CHEST)) {
+            hit = bhr;
+        } else if (t > 48) {
+            hit = new BlockHitResult(new Vec3(c.x, bp.getY() + 0.87, c.z), Direction.UP, bp, false);
+        }
+        if (hit != null) {
+            mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
+            mc.player.swing(InteractionHand.MAIN_HAND);
+        }
     }
 
     static void tickStorage(Minecraft mc) {
@@ -518,7 +549,6 @@ public class ExampleModClient implements ClientModInitializer {
                 sst = SS_TAKE;
                 t = 0;
                 takenStacks = 0;
-                shTaken = 0;
                 takeWait = 3;
                 return;
             }
@@ -526,6 +556,19 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
 
+        if (sst == SS_OPEN_EC) {
+            if (isContainerScreen(mc)) {
+                sst = SS_TAKE;
+                t = 0;
+                takenStacks = 0;
+                takeWait = 3;
+                return;
+            }
+            openEcStep(mc);
+            return;
+        }
+
+        // ombor ochiq: avval block, bo'lmasa shulker
         if (sst == SS_TAKE) {
             if (!isContainerScreen(mc)) {
                 t++;
@@ -535,44 +578,84 @@ public class ExampleModClient implements ClientModInitializer {
                 }
                 return;
             }
-
-            int r = takeStep(mc, true);
+            int r = takeBlocks(mc);
             if (r == -1) return;
-
-            mc.player.closeContainer();
-            t = 0;
-
+            AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
+            int cs = menu.slots.size() - 36;
             if (r == 1) {
+                mc.player.closeContainer();
                 sst = SS_DONE;
-            } else if (shTaken > 0) {
-                sst = SS_SHULKER;
-                shTried.clear();
-            } else if (src == 0) {
-                gotoEnderchest(mc);
-            } else {
-                stop("blok topilmadi");
+                t = 0;
+                return;
+            }
+            int k = findShulkerSlot(menu, cs);
+            if (k < 0) {
+                mc.player.closeContainer();
+                t = 0;
+                if (src == 0) gotoEnderchest(mc);
+                else stop("blok ham, shulker ham topilmadi");
+                return;
+            }
+            if (room(mc, menu.getSlot(k).getItem()) <= 0) {
+                mc.player.closeContainer();
+                stop("inventarda joy yo'q");
+                return;
+            }
+            shChestSlot = k;
+            shPre.clear();
+            for (int i = 0; i < 36; i++) {
+                if (isShulker(mc.player.getInventory().getItem(i))) shPre.add(i);
+            }
+            mc.gameMode.handleInventoryMouseClick(menu.containerId, k, 0, ClickType.QUICK_MOVE, mc.player);
+            sst = SS_FIND_SH;
+            t = 0;
+            return;
+        }
+
+        // shulker inventarga tushganini topamiz
+        if (sst == SS_FIND_SH) {
+            t++;
+            if (t < 4) return;
+            int found = -1;
+            for (int i = 0; i < 36; i++) {
+                if (!shPre.contains(i) && isShulker(mc.player.getInventory().getItem(i))) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                shInv = found;
+                mc.player.closeContainer();
+                sst = SS_EQUIP;
+                t = 0;
+            } else if (t > 14) {
+                shChestTried.add(shChestSlot);
+                sst = SS_TAKE;
+                t = 0;
+                takeWait = 1;
             }
             return;
         }
-                if (sst == SS_SHULKER) {
+
+        // shulkerni 1-slotga olib, qo'lga olamiz
+        if (sst == SS_EQUIP) {
             if (mc.screen != null) {
                 mc.player.closeContainer();
                 return;
             }
-            int i = findShulkerInv(mc);
-            if (i < 0) {
-                stop("shulkerlarda blok topilmadi");
-                return;
-            }
-            shIdx = i;
-            shSel = mc.player.getInventory().getSelectedSlot();
-            shSwapped = i != shSel;
-            if (shSwapped) swapInv(mc, i, shSel);
+            t++;
+            if (t < 3) return;
+            prevSel = mc.player.getInventory().getSelectedSlot();
+            mc.player.getInventory().setSelectedSlot(0);
+            shSwapped = shInv != 0;
+            if (shSwapped) swapInv(mc, shInv, 0);
+            gotBlocks = false;
             sst = SS_SH_WAIT;
             t = 0;
             return;
         }
 
+        // boshni 45 gradus tepaga qaratib, o'ng tugma bosgandek ochamiz (yerga qo'ymaymiz)
         if (sst == SS_SH_WAIT) {
             t++;
             if (isContainerScreen(mc)) {
@@ -583,30 +666,145 @@ public class ExampleModClient implements ClientModInitializer {
                 return;
             }
             if (mc.screen != null) return;
-            // tepaga 45 gradus qarab, ong tugma bosgandek ochamiz
             mc.player.setXRot(approach(mc.player.getXRot(), -45f, 6f));
             if (t > 8 && t % 12 == 0 && Math.abs(mc.player.getXRot() + 45f) < 3f) {
                 mc.gameMode.useItem(mc.player, InteractionHand.MAIN_HAND);
                 mc.player.swing(InteractionHand.MAIN_HAND);
             }
-            if (t > 80) {
-                if (shSwapped) swapInv(mc, shIdx, shSel);
-                shTried.add(shIdx);
-                sst = SS_SHULKER;
+            if (t > 100) {
+                gotBlocks = false;
+                sst = SS_UNEQUIP;
                 t = 0;
             }
             return;
         }
 
         if (sst == SS_SH_TAKE) {
-            int r = takeStep(mc, false);
+            int r = takeBlocks(mc);
             if (r == -1) return;
             mc.player.closeContainer();
-            if (shSwapped) swapInv(mc, shIdx, shSel);
-            shTried.add(shIdx);
+            gotBlocks = r == 1;
+            sst = SS_UNEQUIP;
             t = 0;
-            if (r == 1) sst = SS_DONE;
-            else sst = SS_SHULKER;
+            return;
+        }
+
+        // shulkerni asl slotiga, tanlangan slotni oldingisiga qaytaramiz
+        if (sst == SS_UNEQUIP) {
+            if (mc.screen != null) {
+                mc.player.closeContainer();
+                return;
+            }
+            t++;
+            if (t < 4) return;
+            if (shSwapped) swapInv(mc, shInv, 0);
+            mc.player.getInventory().setSelectedSlot(prevSel);
+            sst = SS_REOPEN;
+            t = 0;
+            return;
+        }
+
+        // omborni qayta ochamiz, shulkerni joyiga qo'yish uchun
+        if (sst == SS_REOPEN) {
+            if (isContainerScreen(mc)) {
+                sst = SS_PUT;
+                t = 0;
+                putState = 0;
+                takeWait = 3;
+                return;
+            }
+            if (mc.screen != null) return;
+            if (src == 0) {
+                t++;
+                if (t == 3 || (t > 3 && t % 60 == 0)) mc.getConnection().sendCommand("team echest");
+                if (t > 200) stop("team echest ochilmadi");
+            } else {
+                openEcStep(mc);
+            }
+            return;
+        }
+
+        // shulkerni olingan slotiga qaytarib qo'yamiz
+        if (sst == SS_PUT) {
+            if (!isContainerScreen(mc)) {
+                t++;
+                if (t > 30) stop("omborni qayta ochib bo'lmadi");
+                return;
+            }
+            if (takeWait > 0) {
+                takeWait--;
+                return;
+            }
+            AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
+            int cs = menu.slots.size() - 36;
+            ItemStack carried = menu.getCarried();
+
+            if (putState == 0) {
+                int ms = -1;
+                if (isShulker(mc.player.getInventory().getItem(shInv))) {
+                    ms = menuIndexOfInv(cs, shInv);
+                } else {
+                    for (int i = 0; i < 36; i++) {
+                        if (!shPre.contains(i) && isShulker(mc.player.getInventory().getItem(i))) {
+                            ms = menuIndexOfInv(cs, i);
+                            break;
+                        }
+                    }
+                }
+                if (ms < 0) {
+                    putState = 2;
+                    return;
+                }
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, ms, 0, ClickType.PICKUP, mc.player);
+                putState = 1;
+                takeWait = 1;
+                return;
+            }
+
+            if (putState == 1) {
+                                if (carried.isEmpty()) {
+                    putState = 2;
+                    return;
+                }
+                int target = shChestSlot;
+                if (target < 0 || target >= cs || !menu.getSlot(target).getItem().isEmpty()) {
+                    target = -1;
+                    for (int i = 0; i < cs; i++) {
+                        if (menu.getSlot(i).getItem().isEmpty()) {
+                            target = i;
+                            break;
+                        }
+                    }
+                }
+                if (target < 0) target = findTarget(menu, carried);
+                if (target >= 0) {
+                    mc.gameMode.handleInventoryMouseClick(menu.containerId, target, 0, ClickType.PICKUP, mc.player);
+                }
+                putState = 2;
+                takeWait = 1;
+                return;
+            }
+
+            // putState == 2: kursorda qolgan narsa bo'lsa joylaymiz, keyin tugatamiz
+            if (!carried.isEmpty()) {
+                int tg = findTarget(menu, carried);
+                if (tg >= 0) {
+                    mc.gameMode.handleInventoryMouseClick(menu.containerId, tg, 0, ClickType.PICKUP, mc.player);
+                }
+                takeWait = 1;
+                return;
+            }
+            shChestTried.add(shChestSlot);
+            if (gotBlocks) {
+                mc.player.closeContainer();
+                sst = SS_DONE;
+                t = 0;
+            } else {
+                sst = SS_TAKE;
+                t = 0;
+                takenStacks = 0;
+                takeWait = 2;
+            }
             return;
         }
 
@@ -764,7 +962,8 @@ public class ExampleModClient implements ClientModInitializer {
         mc.options.keySprint.setDown(true);
         mc.options.keyJump.setDown(mc.player.onGround()); // sakrab yugurish
     }
-        // ===== VILLAGERNI OCHISH (silliq qarab, qo'l qimirlab) =====
+
+    // ===== VILLAGERNI OCHISH (silliq qarab, qo'l qimirlab) =====
     static void tickOpen(Minecraft mc) {
         if (mc.screen instanceof MerchantScreen) {
             state = TRADE;
@@ -817,7 +1016,7 @@ public class ExampleModClient implements ClientModInitializer {
             }
         }
         for (int i = from; i < total; i++) {
-            if (menu.getSlot(i).getItem().isEmpty()) return i;
+                        if (menu.getSlot(i).getItem().isEmpty()) return i;
         }
         return -1;
     }
@@ -943,8 +1142,9 @@ public class ExampleModClient implements ClientModInitializer {
             ph = 0;
             wait = fast ? 0 : 1;
         }
-                                                      }
-        // ---------- kirish nuqtasi ----------
+    }
+
+    // ---------- kirish nuqtasi ----------
     @Override
     public void onInitializeClient() {
         toggleKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
@@ -1069,4 +1269,4 @@ public class ExampleModClient implements ClientModInitializer {
             }).bounds(cx + 5, by, 55, 20).build());
         }
     }
-                                             }
+                    }
