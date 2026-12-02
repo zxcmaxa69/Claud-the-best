@@ -1,3 +1,4 @@
+
 package com.example.client;
 
 import net.fabricmc.api.ClientModInitializer;
@@ -48,8 +49,8 @@ public class ExampleModClient implements ClientModInitializer {
             Items.DIAMOND, Items.EMERALD, Items.GOLD_INGOT, Items.IRON_INGOT,
             Items.AMETHYST_SHARD, Items.LARGE_AMETHYST_BUD, Items.AMETHYST_CLUSTER, Items.AMETHYST_BLOCK};
 
-    static final int BLOCK_BUDGET = 64; // bir borishda maydalanadigan block soni (1 stak)
-    static final int RESERVE = 64;      // inventarda doim qoldiriladigan joy (drop bo'lmasligi uchun)
+    static final int BLOCK_BUDGET = 64;
+    static final int RESERVE = 64;
 
     static KeyMapping toggleKey, menuKey;
     static boolean running = false;
@@ -74,7 +75,7 @@ public class ExampleModClient implements ClientModInitializer {
     // ---------- yordamchi ----------
     static void msg(String s) {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player != null) mc.player.displayClientMessage(Component.literal(s), true); // ortada
+        if (mc.player != null) mc.player.displayClientMessage(Component.literal(s), true);
     }
 
     static void stopKeys(Minecraft mc) {
@@ -84,7 +85,9 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     static boolean in(Item it, Item[] arr) {
-        for (Item a : arr) if (a == it) return true;
+        for (Item a : arr) {
+            if (a == it) return true;
+        }
         return false;
     }
 
@@ -95,7 +98,10 @@ public class ExampleModClient implements ClientModInitializer {
             ItemStack st = mc.player.getInventory().getItem(i);
             if (st.isEmpty()) continue;
             for (Item it : items) {
-                if (st.is(it)) { total += st.getCount(); break; }
+                if (st.is(it)) {
+                    total += st.getCount();
+                    break;
+                }
             }
         }
         return total;
@@ -103,7 +109,9 @@ public class ExampleModClient implements ClientModInitializer {
 
     static int signature(Minecraft mc) {
         int sum = 0;
-        for (int i = 0; i < ALL.length; i++) sum += count(mc, ALL[i]) * (i * 2 + 3);
+        for (int i = 0; i < ALL.length; i++) {
+            sum += count(mc, ALL[i]) * (i * 2 + 3);
+        }
         return sum;
     }
 
@@ -131,7 +139,8 @@ public class ExampleModClient implements ClientModInitializer {
         if (a.isEmpty() || res.isEmpty()) return false;
         if (!o.getCostB().isEmpty()) return false;
         if (o.isOutOfStock()) return false;
-        Item ai = a.getItem(), ri = res.getItem();
+        Item ai = a.getItem();
+        Item ri = res.getItem();
         if (s == 0) return in(ai, BLOCKS) && !in(ri, BLOCKS);
         if (s == 1) return in(ai, RAWS) && ri == SHARD;
         return a.getCount() == 32 && nextOf(ai) != null && ri == nextOf(ai);
@@ -152,8 +161,9 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     static boolean coordsSet() {
-        for (int s = 0; s < N; s++)
+        for (int s = 0; s < N; s++) {
             if (STATIONS[s][0] == 0 && STATIONS[s][1] == 0 && STATIONS[s][2] == 0) return false;
+        }
         return true;
     }
 
@@ -181,7 +191,10 @@ public class ExampleModClient implements ClientModInitializer {
         double bd = 1e9;
         for (Entity e : list) {
             double d = e.distanceToSqr(mc.player);
-            if (d < bd) { bd = d; best = e; }
+            if (d < bd) {
+                bd = d;
+                best = e;
+            }
         }
         return best;
     }
@@ -228,9 +241,15 @@ public class ExampleModClient implements ClientModInitializer {
 
     static void start() {
         Minecraft mc = Minecraft.getInstance();
-        if (!coordsSet()) { msg("Avval menyuda 3 ta koordinatani kiriting"); return; }
+        if (!coordsSet()) {
+            msg("Avval menyuda 3 ta koordinatani kiriting");
+            return;
+        }
         int first = nextStation(mc, -1);
-        if (first < 0) { msg("Inventarda trade qiladigan narsa yo'q"); return; }
+        if (first < 0) {
+            msg("Inventarda trade qiladigan narsa yo'q");
+            return;
+        }
         running = true;
         msg("AutoTrade: YONDI");
         goTo(mc, first, -1);
@@ -259,11 +278,285 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
         int next = nextStation(mc, station);
-        if (next < 0) stop("hammasi tugadi");
-        else goTo(mc, next, station);
+        if (next < 0) {
+            stop("hammasi tugadi");
+        } else {
+            goTo(mc, next, station);
+        }
     }
 
-    // ---------- asosiy ----------
+    // ---------- har tickda ----------
+    static void tick(Minecraft mc) {
+        while (menuKey.consumeClick()) {
+            if (mc.screen == null) mc.setScreen(new AutoTradeScreen());
+        }
+        while (toggleKey.consumeClick()) {
+            if (running) stop("V bosildi");
+            else start();
+        }
+        if (!running || mc.player == null || mc.level == null || mc.gameMode == null) return;
+
+        if (state == HELP) {
+            tickHelp(mc);
+        } else if (state == WALK) {
+            tickWalk(mc);
+        } else if (state == OPEN) {
+            tickOpen(mc);
+        } else if (state == TRADE) {
+            tickTrade(mc);
+        }
+    }
+
+    // ===== YORDAM: o'yinchi o'zi o'tadi, mod yo'lni yozib oladi =====
+    static void tickHelp(Minecraft mc) {
+        helpTick++;
+        if (helpTick % 60 == 0) msg("YORDAM KERAK: yo'ldan o'zingiz o'ting");
+        double[] last = rec.get(rec.size() - 1);
+        double ddx = mc.player.getX() - last[0];
+        double ddy = mc.player.getY() - last[1];
+        double ddz = mc.player.getZ() - last[2];
+        if (Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz) > 1.5) {
+            rec.add(new double[]{mc.player.getX(), mc.player.getY(), mc.player.getZ()});
+        }
+        if (horiz(mc, STATIONS[station]) < 2.2) {
+            learned.put((fromStation + 1) * 10 + station, new ArrayList<>(rec));
+            msg("Yo'l eslab qolindi");
+            state = OPEN;
+            t = 0;
+        }
+    }
+
+    // ===== YURISH =====
+    static void tickWalk(Minecraft mc) {
+        if (mc.screen != null) {
+            stopKeys(mc);
+            return;
+        }
+        double[] c = route.get(routeIdx);
+        boolean last = routeIdx == route.size() - 1;
+        double dx = c[0] - mc.player.getX();
+        double dz = c[2] - mc.player.getZ();
+        double dist = Math.sqrt(dx * dx + dz * dz);
+        if (dist < (last ? 2.0 : 1.5)) {
+            if (last) {
+                stopKeys(mc);
+                state = OPEN;
+                t = 0;
+            } else {
+                routeIdx++;
+            }
+            return;
+        }
+        walkTicks++;
+        if (walkTicks > 2400) {
+            stop("yetib bo'lmadi");
+            return;
+        }
+
+        float heading = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+
+        if (mc.player.horizontalCollision) blockTicks++;
+        else if (blockTicks > 0) blockTicks--;
+
+        if (avoidDir == 0) {
+            if (blockTicks > 14) {
+                boolean leftClear = clear(mc, heading - 90f, 2.0);
+                boolean rightClear = clear(mc, heading + 90f, 2.0);
+                if (leftClear) {
+                    avoidDir = -1;
+                } else if (rightClear) {
+                    avoidDir = 1;
+                } else {
+                    startHelp(mc);
+                    return;
+                }
+                avoidTicks = 0;
+                flipped = false;
+                blockTicks = 0;
+                clearCount = 0;
+            }
+        } else {
+            avoidTicks++;
+            if (clear(mc, heading, 2.5)) clearCount++;
+            else clearCount = 0;
+            if (clearCount >= 4) {
+                avoidDir = 0;
+                blockTicks = 0;
+            } else if (blockTicks > 10) {
+                if (!flipped) {
+                    avoidDir = -avoidDir;
+                    flipped = true;
+                    blockTicks = 0;
+                } else {
+                    startHelp(mc);
+                    return;
+                }
+            } else if (avoidTicks > 200) {
+                startHelp(mc);
+                return;
+            }
+        }
+
+        float moveYaw = heading;
+        if (avoidDir == -1) moveYaw = heading - 90f;
+        if (avoidDir == 1) moveYaw = heading + 90f;
+        mc.player.setYRot(approach(mc.player.getYRot(), moveYaw, 30f));
+        mc.player.setXRot(approach(mc.player.getXRot(), 0f, 10f));
+        boolean aligned = Math.abs(Mth.wrapDegrees(moveYaw - mc.player.getYRot())) < 60f;
+        mc.options.keyUp.setDown(aligned);
+        mc.options.keySprint.setDown(true);
+        mc.options.keyJump.setDown(mc.player.onGround());
+    }
+
+    // ===== VILLAGERNI OCHISH (silliq qarab) =====
+    static void tickOpen(Minecraft mc) {
+        if (mc.screen instanceof MerchantScreen) {
+            state = TRADE;
+            ti = 0;
+            ph = 0;
+            wait = 3;
+            pending = 0;
+            sub = 0;
+            budget = BLOCK_BUDGET;
+            spaceFull = false;
+            t = 0;
+            return;
+        }
+        if (mc.screen != null) return;
+        stopKeys(mc);
+        t++;
+        if (t > 400) {
+            stop("villager topilmadi");
+            return;
+        }
+        Entity v = nearestVillager(mc);
+        if (v == null) {
+            if (t > 80) stop("villager topilmadi");
+            return;
+        }
+        boolean aimed = lookAt(mc, v, 4.0f);
+        if (aimed && t % 8 == 0) {
+            mc.gameMode.interact(mc.player, v, InteractionHand.MAIN_HAND);
+        }
+    }
+
+    // ===== TRADE =====
+    static void tickTrade(Minecraft mc) {
+        if (!(mc.screen instanceof MerchantScreen screen)) {
+            state = OPEN;
+            t = 0;
+            return;
+        }
+        MerchantMenu menu = screen.getMenu();
+        int size = menu.getOffers().size();
+        if (size == 0) {
+            t++;
+            if (t > 80) stop("trade ro'yxati bo'sh");
+            return;
+        }
+        if (wait > 0) {
+            wait--;
+            return;
+        }
+
+        if (ph == 0) {
+            while (ti < size && !accept(menu.getOffers().get(ti), station)) ti++;
+            if (ti >= size || (station == 0 && budget <= 0)) {
+                finishVisit(mc);
+                return;
+            }
+            mc.getConnection().send(new ServerboundSelectTradePacket(ti));
+            ph = 1;
+            wait = 4;
+            return;
+        }
+
+        if (ph == 1) {
+            MerchantOffer o = menu.getOffers().get(ti);
+            ItemStack input = menu.getSlot(0).getItem();
+            int c = o.getCostA().getCount();
+            int r = o.getResult().getCount();
+            int avail = 0;
+            if (!input.isEmpty() && input.is(o.getCostA().getItem())) avail = input.getCount() / c;
+            if (avail <= 0) {
+                ti++;
+                ph = 0;
+                return;
+            }
+            int roomTrades = Math.max(0, (room(mc, o.getResult().getItem()) - RESERVE) / r);
+            int n = Math.min(avail, roomTrades);
+            if (station == 0) n = Math.min(n, budget);
+            if (n <= 0) {
+                if (roomTrades <= 0) spaceFull = true;
+                ph = 3;
+                return;
+            }
+            if (station == 0) budget -= n;
+            if (n == avail) {
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, 2, 0, ClickType.QUICK_MOVE, mc.player);
+                ph = 3;
+                wait = 3;
+            } else {
+                pending = n;
+                sub = 0;
+                ph = 2;
+            }
+            return;
+        }
+
+        if (ph == 2) {
+            if (pending <= 0) {
+                ph = 3;
+                return;
+            }
+            if (sub == 0) {
+                if (!menu.getSlot(2).hasItem()) {
+                    pending = 0;
+                    return;
+                }
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, 2, 0, ClickType.PICKUP, mc.player);
+                sub = 1;
+                wait = 1;
+            } else {
+                ItemStack carried = menu.getCarried();
+                int target = -1;
+                for (int i = 3; i < 39 && target < 0; i++) {
+                    ItemStack st = menu.getSlot(i).getItem();
+                    if (!st.isEmpty() && st.is(carried.getItem())
+                            && st.getCount() + carried.getCount() <= st.getMaxStackSize()) {
+                        target = i;
+                    }
+                }
+                for (int i = 3; i < 39 && target < 0; i++) {
+                    if (menu.getSlot(i).getItem().isEmpty()) target = i;
+                }
+                if (target < 0) {
+                    pending = 0;
+                    spaceFull = true;
+                    return;
+                }
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, target, 0, ClickType.PICKUP, mc.player);
+                pending--;
+                sub = 0;
+                wait = 1;
+            }
+            return;
+        }
+
+        if (ph == 3) {
+            if (!menu.getSlot(0).getItem().isEmpty()) {
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, 0, 0, ClickType.QUICK_MOVE, mc.player);
+            }
+            if (!menu.getSlot(1).getItem().isEmpty()) {
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, 1, 0, ClickType.QUICK_MOVE, mc.player);
+            }
+            ti++;
+            ph = 0;
+            wait = 2;
+        }
+    }
+
+    // ---------- kirish nuqtasi ----------
     @Override
     public void onInitializeClient() {
         toggleKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
@@ -271,203 +564,7 @@ public class ExampleModClient implements ClientModInitializer {
         menuKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
                 "key.autotrade.menu", GLFW.GLFW_KEY_RIGHT_SHIFT, KeyMapping.Category.MISC));
 
-        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
-            while (menuKey.consumeClick()) {
-                if (mc.screen == null) mc.setScreen(new AutoTradeScreen());
-            }
-            while (toggleKey.consumeClick()) {
-                if (running) stop("V bosildi"); else start();
-            }
-            if (!running || mc.player == null || mc.level == null || mc.gameMode == null) return;
-
-            // ===== YORDAM: o'yinchi o'zi o'tadi, mod yo'lni yozib oladi =====
-            if (state == HELP) {
-                helpTick++;
-                if (helpTick % 60 == 0) msg("YORDAM KERAK: yo'ldan o'zingiz o'ting");
-                double[] last = rec.get(rec.size() - 1);
-                double ddx = mc.player.getX() - last[0], ddy = mc.player.getY() - last[1], ddz = mc.player.getZ() - last[2];
-                if (Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz) > 1.5) {
-                    rec.add(new double[]{mc.player.getX(), mc.player.getY(), mc.player.getZ()});
-                }
-                if (horiz(mc, STATIONS[station]) < 2.2) {
-                    learned.put((fromStation + 1) * 10 + station, new ArrayList<>(rec));
-                    msg("Yo'l eslab qolindi");
-                    state = OPEN;
-                    t = 0;
-                }
-                return;
-            }
-
-            // ===== YURISH =====
-            if (state == WALK) {
-                if (mc.screen != null) { stopKeys(mc); return; }
-                double[] c = route.get(routeIdx);
-                boolean last = routeIdx == route.size() - 1;
-                double dx = c[0] - mc.player.getX();
-                double dz = c[2] - mc.player.getZ();
-                double dist = Math.sqrt(dx * dx + dz * dz);
-                if (dist < (last ? 2.0 : 1.5)) {
-                    if (last) {
-                        stopKeys(mc);
-                        state = OPEN;
-                        t = 0;
-                    } else {
-                        routeIdx++;
-                    }
-                    return;
-                }
-                if (++walkTicks > 2400) { stop("yetib bo'lmadi"); return; }
-
-                float heading = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
-
-                if (mc.player.horizontalCollision) blockTicks++;
-                else if (blockTicks > 0) blockTicks--;
-
-                if (avoidDir == 0) {
-                    if (blockTicks > 14) {
-                        boolean leftClear = clear(mc, heading - 90f, 2.0);
-                        boolean rightClear = clear(mc, heading + 90f, 2.0);
-                        if (leftClear) avoidDir = -1;
-                        else if (rightClear) avoidDir = 1;
-                        else { startHelp(mc); return; }
-                        avoidTicks = 0;
-                        flipped = false;
-                        blockTicks = 0;
-                        clearCount = 0;
-                    }
-                } else {
-                    avoidTicks++;
-                    if (clear(mc, heading, 2.5)) clearCount++; else clearCount = 0;
-                    if (clearCount >= 4) {
-                        avoidDir = 0;
-                        blockTicks = 0;
-                    } else if (blockTicks > 10) {
-                        if (!flipped) { avoidDir = -avoidDir; flipped = true; blockTicks = 0; }
-                        else { startHelp(mc); return; }
-                    } else if (avoidTicks > 200) {
-                        startHelp(mc);
-                        return;
-                    }
-                }
-
-                float moveYaw = heading + (avoidDir == -1 ? -90f : avoidDir == 1 ? 90f : 0f);
-                mc.player.setYRot(approach(mc.player.getYRot(), moveYaw, 30f));
-                mc.player.setXRot(approach(mc.player.getXRot(), 0f, 10f));
-                boolean aligned = Math.abs(Mth.wrapDegrees(moveYaw - mc.player.getYRot())) < 60f;
-                mc.options.keyUp.setDown(aligned);
-                mc.options.keySprint.setDown(true);
-                mc.options.keyJump.setDown(mc.player.onGround()); // sakrab yugurish
-                return;
-            }
-
-            // ===== VILLAGERNI OCHISH (silliq qarab) =====
-            if (state == OPEN) {
-                if (mc.screen instanceof MerchantScreen) {
-                    state = TRADE;
-                    ti = 0; ph = 0; wait = 3; pending = 0; sub = 0;
-                    budget = BLOCK_BUDGET;
-                    spaceFull = false;
-                    return;
-                }
-                if (mc.screen != null) return;
-                stopKeys(mc);
-                t++;
-                if (t > 400) { stop("villager topilmadi"); return; }
-                Entity v = nearestVillager(mc);
-                if (v == null) { if (t > 80) stop("villager topilmadi"); return; }
-                boolean aimed = lookAt(mc, v, 4.0f);
-                if (aimed && t % 8 == 0) {
-                    mc.gameMode.interact(mc.player, v, InteractionHand.MAIN_HAND);
-                }
-                return;
-            }
-
-            // ===== TRADE =====
-            if (state == TRADE) {
-                if (!(mc.screen instanceof MerchantScreen screen)) { state = OPEN; t = 0; return; }
-                MerchantMenu menu = screen.getMenu();
-                int size = menu.getOffers().size();
-                if (size == 0) {
-                    if (++t > 80) stop("trade ro'yxati bo'sh");
-                    return;
-                }
-                if (wait > 0) { wait--; return; }
-
-                if (ph == 0) { // keyingi mos trade'ni topish
-                    while (ti < size && !accept(menu.getOffers().get(ti), station)) ti++;
-                    if (ti >= size || (station == 0 && budget <= 0)) { finishVisit(mc); return; }
-                    mc.getConnection().send(new ServerboundSelectTradePacket(ti));
-                    ph = 1;
-                    wait = 4;
-                    return;
-                }
-
-                if (ph == 1) { // nechta trade qilish mumkinligini hisoblash
-                    MerchantOffer o = menu.getOffers().get(ti);
-                    ItemStack input = menu.getSlot(0).getItem();
-                    int c = o.getCostA().getCount();
-                    int r = o.getResult().getCount();
-                    int avail = (input.isEmpty() || !input.is(o.getCostA().getItem())) ? 0 : input.getCount() / c;
-                    if (avail <= 0) { ti++; ph = 0; return; }
-                    int roomTrades = Math.max(0, (room(mc, o.getResult().getItem()) - RESERVE) / r);
-                    int n = Math.min(avail, roomTrades);
-                    if (station == 0) n = Math.min(n, budget);
-                    if (n <= 0) {
-                        if (roomTrades <= 0) spaceFull = true;
-                        ph = 3;
-                        return;
-                    }
-                    if (station == 0) budget -= n;
-                    if (n == avail) {
-                        mc.gameMode.handleInventoryMouseClick(menu.containerId, 2, 0, ClickType.QUICK_MOVE, mc.player);
-                        ph = 3;
-                        wait = 3;
-                    } else {
-                        pending = n;
-                        sub = 0;
-                        ph = 2;
-                    }
-                    return;
-                }
-
-                if (ph == 2) { // bittalab trade (joy yoki limit yetmasa)
-                    if (pending <= 0) { ph = 3; return; }
-                    if (sub == 0) {
-                        if (!menu.getSlot(2).hasItem()) { pending = 0; return; }
-                        mc.gameMode.handleInventoryMouseClick(menu.containerId, 2, 0, ClickType.PICKUP, mc.player);
-                        sub = 1;
-                        wait = 1;
-                    } else {
-                        ItemStack carried = menu.getCarried();
-                        int target = -1;
-                        for (int i = 3; i < 39 && target < 0; i++) {
-                            ItemStack st = menu.getSlot(i).getItem();
-                            if (!st.isEmpty() && st.is(carried.getItem())
-                                    && st.getCount() + carried.getCount() <= st.getMaxStackSize()) target = i;
-                        }
-                        for (int i = 3; i < 39 && target < 0; i++) {
-                            if (menu.getSlot(i).getItem().isEmpty()) target = i;
-                        }
-                        if (target < 0) { pending = 0; spaceFull = true; return; }
-                        mc.gameMode.handleInventoryMouseClick(menu.containerId, target, 0, ClickType.PICKUP, mc.player);
-                        pending--;
-                        sub = 0;
-                        wait = 1;
-                    }
-                    return;
-                }
-
-                if (ph == 3) { // qolgan kirish itemlarini inventarga qaytarish
-                    if (!menu.getSlot(0).getItem().isEmpty())
-                        mc.gameMode.handleInventoryMouseClick(menu.containerId, 0, 0, ClickType.QUICK_MOVE, mc.player);
-                    if (!menu.getSlot(1).getItem().isEmpty())
-                        mc.gameMode.handleInventoryMouseClick(menu.containerId, 1, 0, ClickType.QUICK_MOVE, mc.player);
-                    ti++;
-                    ph = 0;
-                    wait = 2;
-                }
-            }
-        });
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> tick(mc));
     }
 
     // ---------- Menyu ----------
@@ -475,4 +572,53 @@ public class ExampleModClient implements ClientModInitializer {
         private final EditBox[][] boxes = new EditBox[N][3];
 
         AutoTradeScreen() {
-            super(Component.
+            super(Component.literal("AutoTrade"));
+        }
+
+        @Override
+        protected void init() {
+                        int cx = this.width / 2;
+            String[] hints = {"X", "Y", "Z"};
+            for (int s = 0; s < N; s++) {
+                int y = 20 + s * 30;
+                for (int i = 0; i < 3; i++) {
+                    EditBox b = new EditBox(this.font, cx - 130 + i * 62, y, 58, 20, Component.literal(hints[i]));
+                    b.setHint(Component.literal(NAMES[s].substring(0, 1) + hints[i]));
+                    b.setMaxLength(12);
+                    if (STATIONS[s][0] != 0 || STATIONS[s][1] != 0 || STATIONS[s][2] != 0) {
+                        b.setValue(String.valueOf(Math.round(STATIONS[s][i] * 10.0) / 10.0));
+                    }
+                    boxes[s][i] = b;
+                    this.addRenderableWidget(b);
+                }
+                final int row = s;
+                this.addRenderableWidget(Button.builder(Component.literal("Joyim"), btn -> {
+                    Minecraft mc = Minecraft.getInstance();
+                    if (mc.player == null) return;
+                    boxes[row][0].setValue(String.valueOf(Math.round(mc.player.getX() * 10.0) / 10.0));
+                    boxes[row][1].setValue(String.valueOf(Math.round(mc.player.getY() * 10.0) / 10.0));
+                    boxes[row][2].setValue(String.valueOf(Math.round(mc.player.getZ() * 10.0) / 10.0));
+                }).bounds(cx + 60, y, 50, 20).build());
+            }
+            int by = 20 + N * 30 + 5;
+            this.addRenderableWidget(Button.builder(Component.literal("START"), btn -> {
+                try {
+                    for (int s = 0; s < N; s++) {
+                        for (int i = 0; i < 3; i++) {
+                            STATIONS[s][i] = Double.parseDouble(boxes[s][i].getValue().trim());
+                        }
+                    }
+                } catch (Exception e) {
+                    msg("Koordinata noto'g'ri");
+                    return;
+                }
+                Minecraft.getInstance().setScreen(null);
+                start();
+            }).bounds(cx - 60, by, 55, 20).build());
+            this.addRenderableWidget(Button.builder(Component.literal("STOP"), btn -> {
+                Minecraft.getInstance().setScreen(null);
+                stop("menyudan");
+            }).bounds(cx + 5, by, 55, 20).build());
+        }
+    }
+}
