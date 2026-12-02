@@ -1,4 +1,3 @@
-
 package com.example.client;
 
 import net.fabricmc.api.ClientModInitializer;
@@ -49,8 +48,8 @@ public class ExampleModClient implements ClientModInitializer {
             Items.DIAMOND, Items.EMERALD, Items.GOLD_INGOT, Items.IRON_INGOT,
             Items.AMETHYST_SHARD, Items.LARGE_AMETHYST_BUD, Items.AMETHYST_CLUSTER, Items.AMETHYST_BLOCK};
 
-    static final int BLOCK_BUDGET = 64;
-    static final int RESERVE = 64;
+    static final int BLOCK_BUDGET = 64; // bir borishda maydalanadigan block soni (1 stak)
+    static final int RESERVE = 64;      // inventarda doim qoldiriladigan joy (drop bo'lmasligi uchun)
 
     static KeyMapping toggleKey, menuKey;
     static boolean running = false;
@@ -71,11 +70,12 @@ public class ExampleModClient implements ClientModInitializer {
     // trade
     static int ti = 0, ph = 0, wait = 0, pending = 0, sub = 0, budget = 0;
     static boolean spaceFull = false;
+    static boolean did = false, passProgress = false;
 
     // ---------- yordamchi ----------
     static void msg(String s) {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player != null) mc.player.displayClientMessage(Component.literal(s), true);
+        if (mc.player != null) mc.player.displayClientMessage(Component.literal(s), true); // ortada
     }
 
     static void stopKeys(Minecraft mc) {
@@ -306,8 +306,7 @@ public class ExampleModClient implements ClientModInitializer {
             tickTrade(mc);
         }
     }
-
-    // ===== YORDAM: o'yinchi o'zi o'tadi, mod yo'lni yozib oladi =====
+        // ===== YORDAM: o'yinchi o'zi o'tadi, mod yo'lni yozib oladi =====
     static void tickHelp(Minecraft mc) {
         helpTick++;
         if (helpTick % 60 == 0) msg("YORDAM KERAK: yo'ldan o'zingiz o'ting");
@@ -405,7 +404,7 @@ public class ExampleModClient implements ClientModInitializer {
         boolean aligned = Math.abs(Mth.wrapDegrees(moveYaw - mc.player.getYRot())) < 60f;
         mc.options.keyUp.setDown(aligned);
         mc.options.keySprint.setDown(true);
-        mc.options.keyJump.setDown(mc.player.onGround());
+        mc.options.keyJump.setDown(mc.player.onGround()); // sakrab yugurish
     }
 
     // ===== VILLAGERNI OCHISH (silliq qarab) =====
@@ -419,6 +418,8 @@ public class ExampleModClient implements ClientModInitializer {
             sub = 0;
             budget = BLOCK_BUDGET;
             spaceFull = false;
+            did = false;
+            passProgress = false;
             t = 0;
             return;
         }
@@ -459,9 +460,15 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
 
-        if (ph == 0) {
+        if (ph == 0) { // keyingi mos trade'ni topish
             while (ti < size && !accept(menu.getOffers().get(ti), station)) ti++;
             if (ti >= size || (station == 0 && budget <= 0)) {
+                // comprest villageri: yangi hosil bo'lgan itemlar uchun qayta aylanish
+                if (station == 2 && passProgress && hasWork(mc, 2)) {
+                    passProgress = false;
+                    ti = 0;
+                    return;
+                }
                 finishVisit(mc);
                 return;
             }
@@ -471,7 +478,8 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
 
-        if (ph == 1) {
+        if (ph == 1) { // nechta trade qilish mumkinligini hisoblash
+            did = false;
             MerchantOffer o = menu.getOffers().get(ti);
             ItemStack input = menu.getSlot(0).getItem();
             int c = o.getCostA().getCount();
@@ -479,8 +487,7 @@ public class ExampleModClient implements ClientModInitializer {
             int avail = 0;
             if (!input.isEmpty() && input.is(o.getCostA().getItem())) avail = input.getCount() / c;
             if (avail <= 0) {
-                ti++;
-                ph = 0;
+                ph = 3;
                 return;
             }
             int roomTrades = Math.max(0, (room(mc, o.getResult().getItem()) - RESERVE) / r);
@@ -492,6 +499,7 @@ public class ExampleModClient implements ClientModInitializer {
                 return;
             }
             if (station == 0) budget -= n;
+            did = true;
             if (n == avail) {
                 mc.gameMode.handleInventoryMouseClick(menu.containerId, 2, 0, ClickType.QUICK_MOVE, mc.player);
                 ph = 3;
@@ -504,7 +512,7 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
 
-        if (ph == 2) {
+        if (ph == 2) { // bittalab trade (joy yoki limit yetmasa)
             if (pending <= 0) {
                 ph = 3;
                 return;
@@ -543,20 +551,24 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
 
-        if (ph == 3) {
+        if (ph == 3) { // qolgan kirish itemlarini inventarga qaytarish
             if (!menu.getSlot(0).getItem().isEmpty()) {
                 mc.gameMode.handleInventoryMouseClick(menu.containerId, 0, 0, ClickType.QUICK_MOVE, mc.player);
             }
             if (!menu.getSlot(1).getItem().isEmpty()) {
                 mc.gameMode.handleInventoryMouseClick(menu.containerId, 1, 0, ClickType.QUICK_MOVE, mc.player);
             }
-            ti++;
+            if (did) {
+                passProgress = true; // shu trade'ni qayta tanlab, qolgan itemlarni ham o'tkazamiz
+            } else {
+                ti++;
+            }
+            did = false;
             ph = 0;
             wait = 2;
         }
-    }
-
-    // ---------- kirish nuqtasi ----------
+                        }
+        // ---------- kirish nuqtasi ----------
     @Override
     public void onInitializeClient() {
         toggleKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
@@ -577,7 +589,7 @@ public class ExampleModClient implements ClientModInitializer {
 
         @Override
         protected void init() {
-                        int cx = this.width / 2;
+            int cx = this.width / 2;
             String[] hints = {"X", "Y", "Z"};
             for (int s = 0; s < N; s++) {
                 int y = 20 + s * 30;
