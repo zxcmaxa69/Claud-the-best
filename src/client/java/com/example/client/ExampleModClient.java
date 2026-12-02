@@ -8,33 +8,45 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.MerchantScreen;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.MerchantMenu;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.trading.MerchantOffer;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class ExampleModClient implements ClientModInitializer {
 
     // 0 = block maydalovchi, 1 = crystal qiluvchi, 2 = comprest qiluvchi
     static final int N = 3;
     static double[][] STATIONS = new double[N][3];
+    static double[] ECH = new double[3]; // enderchest yonidagi joy
     static final String[] NAMES = {"1: Block", "2: Crystal", "3: Comprest"};
 
     // Zanjir: crystal(shard) -> comprest(large bud) -> super(cluster) -> ultra(block)
@@ -48,34 +60,43 @@ public class ExampleModClient implements ClientModInitializer {
             Items.DIAMOND, Items.EMERALD, Items.GOLD_INGOT, Items.IRON_INGOT,
             Items.AMETHYST_SHARD, Items.LARGE_AMETHYST_BUD, Items.AMETHYST_CLUSTER, Items.AMETHYST_BLOCK};
 
-    static final int BLOCK_BUDGET = 64; // bir borishda maydalanadigan block soni (1 stak)
-    static final int RESERVE = 64;      // inventarda doim qoldiriladigan joy (drop bo'lmasligi uchun)
+    static final int BLOCK_BUDGET = 64;
+    static final int RESERVE_SLOTS = 1;
+    static final int TAKE_BLOCK_STACKS = 2;
+    static final int TAKE_SHULKERS = 3;
 
     static KeyMapping toggleKey, menuKey;
     static boolean running = false;
-    static final int IDLE = 0, WALK = 1, OPEN = 2, TRADE = 3, HELP = 4;
-    static int state = IDLE, station = 0, fromStation = -1, t = 0;
-    static int sigBefore = 0;
 
-    // yurish
+    static final int IDLE = 0, WALK = 1, OPEN = 2, TRADE = 3, HELP = 4, STORAGE = 5;
+    static int state = IDLE, station = 0, curLoc = -1, destId = 0, arriveState = OPEN, walkKey = 0, t = 0;
+    static int sigBefore = 0;
+    static double[] curTarget = new double[3];
+
+    static final int SS_CMD = 0, SS_WAIT_TEAM = 1, SS_TAKE = 2, SS_OPEN_EC = 3,
+            SS_SHULKER = 4, SS_SH_WAIT = 5, SS_SH_TAKE = 6, SS_DONE = 7;
+    static int sst = SS_CMD, src = 0, takeWait = 0, takenStacks = 0, shTaken = 0;
+    static int shIdx = -1, shSel = 0;
+    static boolean shSwapped = false;
+    static Set<Integer> shTried = new HashSet<>();
+
     static List<double[]> route = new ArrayList<>();
     static int routeIdx = 0, walkTicks = 0, blockTicks = 0, avoidDir = 0, avoidTicks = 0, clearCount = 0;
+    static int lootTicks = 0, lootDetours = 0;
     static boolean flipped = false;
+    static Set<Integer> ignored = new HashSet<>();
 
-    // o'rganilgan yo'llar
     static Map<Integer, List<double[]>> learned = new HashMap<>();
     static List<double[]> rec = new ArrayList<>();
     static int helpTick = 0;
 
-    // trade
-    static int ti = 0, ph = 0, wait = 0, pending = 0, sub = 0, budget = 0;
+    static int ti = 0, ph = 0, wait = 0, pending = 0, budget = 0, poll = 0;
     static boolean spaceFull = false;
     static boolean did = false, passProgress = false;
 
-    // ---------- yordamchi ----------
     static void msg(String s) {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player != null) mc.player.displayClientMessage(Component.literal(s), true); // ortada
+        if (mc.player != null) mc.player.displayClientMessage(Component.literal(s), true);
     }
 
     static void stopKeys(Minecraft mc) {
@@ -115,14 +136,16 @@ public class ExampleModClient implements ClientModInitializer {
         return sum;
     }
 
-    static int room(Minecraft mc, Item item) {
-        int max = new ItemStack(item).getMaxStackSize();
+    static int room(Minecraft mc, ItemStack proto) {
+        int max = proto.getMaxStackSize();
         int r = 0;
+        int empty = 0;
         for (int i = 0; i < 36; i++) {
             ItemStack s = mc.player.getInventory().getItem(i);
-            if (s.isEmpty()) r += max;
-            else if (s.is(item)) r += Math.max(0, max - s.getCount());
+            if (s.isEmpty()) empty++;
+            else if (ItemStack.isSameItemSameComponents(s, proto)) r += Math.max(0, max - s.getCount());
         }
+        r += Math.max(0, empty - RESERVE_SLOTS) * max;
         return r;
     }
 
@@ -146,17 +169,22 @@ public class ExampleModClient implements ClientModInitializer {
         return a.getCount() == 32 && nextOf(ai) != null && ri == nextOf(ai);
     }
 
+    static boolean hasCost(Minecraft mc, MerchantOffer o) {
+        return count(mc, o.getCostA().getItem()) >= o.getCostA().getCount();
+    }
+
     static boolean hasWork(Minecraft mc, int s) {
         if (s == 0) return count(mc, BLOCKS) > 0;
         if (s == 1) return count(mc, RAWS) > 0;
         return count(mc, SHARD) >= 32 || count(mc, COMPREST) >= 32 || count(mc, SUPER) >= 32;
     }
-
-    static int nextStation(Minecraft mc, int from) {
-        for (int k = 0; k < N; k++) {
-            int s = (from + 1 + k) % N;
-            if (hasWork(mc, s)) return s;
+        // Keyingi villager: avval oxiriga yaqin (crystal, comprest), keyin block. O'zini ketma-ket tanlamaydi.
+    static int pickNext(Minecraft mc, int last) {
+        int[] order = {1, 2, 0};
+        for (int s : order) {
+            if (s != last && hasWork(mc, s)) return s;
         }
+        if (last >= 0 && last < N && hasWork(mc, last)) return last;
         return -1;
     }
 
@@ -165,6 +193,22 @@ public class ExampleModClient implements ClientModInitializer {
             if (STATIONS[s][0] == 0 && STATIONS[s][1] == 0 && STATIONS[s][2] == 0) return false;
         }
         return true;
+    }
+
+    static boolean echSet() {
+        return ECH[0] != 0 || ECH[1] != 0 || ECH[2] != 0;
+    }
+
+    static boolean isShulker(ItemStack s) {
+        if (s.isEmpty()) return false;
+        if (s.getItem() instanceof BlockItem bi) {
+            return bi.getBlock() instanceof ShulkerBoxBlock;
+        }
+        return false;
+    }
+
+    static boolean isContainerScreen(Minecraft mc) {
+        return mc.screen instanceof AbstractContainerScreen<?> && !(mc.screen instanceof MerchantScreen);
     }
 
     // ---------- yurish yordamchilari ----------
@@ -199,12 +243,12 @@ public class ExampleModClient implements ClientModInitializer {
         return best;
     }
 
-    // villagerga silliq qarash. Qarab bo'lsa true
-    static boolean lookAt(Minecraft mc, Entity e, float step) {
+    // Nuqtaga silliq qarash. Qarab bo'lsa true
+    static boolean lookAtPoint(Minecraft mc, double x, double y, double z, float step) {
         Vec3 eye = mc.player.getEyePosition();
-        double dx = e.getX() - eye.x;
-        double dy = (e.getY() + e.getBbHeight() * 0.6) - eye.y;
-        double dz = e.getZ() - eye.z;
+        double dx = x - eye.x;
+        double dy = y - eye.y;
+        double dz = z - eye.z;
         double hd = Math.sqrt(dx * dx + dz * dz);
         float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
         float pitch = (float) (-Math.toDegrees(Math.atan2(dy, hd)));
@@ -220,39 +264,109 @@ public class ExampleModClient implements ClientModInitializer {
         return Math.sqrt(dx * dx + dz * dz);
     }
 
+    static double arriveDist() {
+        return destId == 3 ? 2.5 : 2.0;
+    }
+
+    // Yerda yotgan rudalar / itemlar (zanjirga tegishli), yaqin bo'lsa
+    static ItemEntity findLoot(Minecraft mc) {
+        AABB box = mc.player.getBoundingBox().inflate(7.0, 3.0, 7.0);
+        List<ItemEntity> list = mc.level.getEntitiesOfClass(ItemEntity.class, box);
+        ItemEntity best = null;
+        double bd = 1e9;
+        for (ItemEntity e : list) {
+            ItemStack st = e.getItem();
+            if (st.isEmpty() || !in(st.getItem(), ALL)) continue;
+            if (ignored.contains(e.getId())) continue;
+            if (room(mc, st) <= 0) continue;
+            double d = e.distanceToSqr(mc.player);
+            if (d < bd) {
+                bd = d;
+                best = e;
+            }
+        }
+        return best;
+    }
+
+    static BlockPos findEnderChest(Minecraft mc) {
+        BlockPos base = mc.player.blockPosition();
+        BlockPos best = null;
+        double bd = 1e9;
+        for (int x = -4; x <= 4; x++) {
+            for (int y = -2; y <= 3; y++) {
+                for (int z = -4; z <= 4; z++) {
+                    BlockPos p = base.offset(x, y, z);
+                    if (mc.level.getBlockState(p).is(Blocks.ENDER_CHEST)) {
+                        double d = p.distSqr(base);
+                        if (d < bd) {
+                            bd = d;
+                            best = p;
+                        }
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
     // ---------- boshqaruv ----------
-    static void goTo(Minecraft mc, int s, int from) {
-        station = s;
-        fromStation = from;
+    static void goToPoint(Minecraft mc, double[] target, int id, int arrive) {
+        destId = id;
+        arriveState = arrive;
+        curTarget = target;
+        walkKey = (curLoc + 1) * 10 + id;
         state = WALK;
         walkTicks = 0;
         blockTicks = 0;
         avoidDir = 0;
+        avoidTicks = 0;
         clearCount = 0;
+        lootTicks = 0;
+        lootDetours = 0;
         flipped = false;
         route = new ArrayList<>();
-        List<double[]> l = learned.get((from + 1) * 10 + s);
+        List<double[]> l = learned.get(walkKey);
         if (l != null) route.addAll(l);
-        route.add(STATIONS[s]);
+        route.add(target);
         routeIdx = 0;
+    }
+
+    static void resumeWalk(Minecraft mc) {
+        state = WALK;
+        walkTicks = 0;
+        blockTicks = 0;
+        avoidDir = 0;
+        avoidTicks = 0;
+        clearCount = 0;
+        lootTicks = 0;
+        flipped = false;
+        route = new ArrayList<>();
+        route.add(curTarget);
+        routeIdx = 0;
+    }
+
+    static void goTo(Minecraft mc, int s) {
+        station = s;
         sigBefore = signature(mc);
         msg("-> " + NAMES[s]);
+        goToPoint(mc, STATIONS[s], s, OPEN);
     }
 
     static void start() {
         Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null) return;
         if (!coordsSet()) {
-            msg("Avval menyuda 3 ta koordinatani kiriting");
+            msg("Avval menyuda 3 ta vileger koordinatasini kiriting");
             return;
         }
-        int first = nextStation(mc, -1);
-        if (first < 0) {
-            msg("Inventarda trade qiladigan narsa yo'q");
-            return;
-        }
+        ignored.clear();
+        shTried.clear();
+        curLoc = -1;
         running = true;
         msg("AutoTrade: YONDI");
-        goTo(mc, first, -1);
+        int first = pickNext(mc, -1);
+        if (first >= 0) goTo(mc, first);
+        else beginStorage(mc);
     }
 
     static void stop(String why) {
@@ -277,11 +391,228 @@ public class ExampleModClient implements ClientModInitializer {
             stop(spaceFull ? "inventar to'ldi" : "o'zgarish bo'lmadi");
             return;
         }
-        int next = nextStation(mc, station);
-        if (next < 0) {
-            stop("hammasi tugadi");
-        } else {
-            goTo(mc, next, station);
+        int next = pickNext(mc, station);
+        if (next >= 0) goTo(mc, next);
+        else beginStorage(mc);
+                          }
+        // ---------- ombor ----------
+    static void beginStorage(Minecraft mc) {
+        state = STORAGE;
+        sst = SS_CMD;
+        src = 0;
+        t = 0;
+        takenStacks = 0;
+        shTaken = 0;
+        shTried.clear();
+        msg("Block qolmadi: /team echest");
+    }
+
+    static void afterStorage(Minecraft mc) {
+        int first = pickNext(mc, -1);
+        if (first < 0) {
+            stop("blok topilmadi");
+            return;
+        }
+        goTo(mc, first);
+    }
+
+    static void gotoEnderchest(Minecraft mc) {
+        if (isContainerScreen(mc)) mc.player.closeContainer();
+        if (!echSet()) {
+            stop("blok yo'q, enderchest koordinatasi kiritilmagan");
+            return;
+        }
+        src = 1;
+        takenStacks = 0;
+        shTaken = 0;
+        sst = SS_OPEN_EC;
+        t = 0;
+        msg("-> Enderchest");
+        goToPoint(mc, ECH, 3, STORAGE);
+    }
+
+    static int menuSlot(int invIndex) {
+        return invIndex < 9 ? 36 + invIndex : invIndex;
+    }
+
+    static void swapInv(Minecraft mc, int invIndex, int hotbar) {
+        mc.gameMode.handleInventoryMouseClick(mc.player.inventoryMenu.containerId,
+                menuSlot(invIndex), hotbar, ClickType.SWAP, mc.player);
+    }
+
+    static int findBlockSlot(AbstractContainerMenu menu, int cs) {
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < cs; i++) {
+                ItemStack st = menu.getSlot(i).getItem();
+                if (st.isEmpty()) continue;
+                Item it = st.getItem();
+                if (pass == 0 && (it == Items.DIAMOND_BLOCK || it == Items.EMERALD_BLOCK)) return i;
+                if (pass == 1 && in(it, BLOCKS)) return i;
+            }
+        }
+        return -1;
+    }
+
+    static int findShulkerSlot(AbstractContainerMenu menu, int cs) {
+        for (int i = 0; i < cs; i++) {
+            if (isShulker(menu.getSlot(i).getItem())) return i;
+        }
+        return -1;
+    }
+
+    static int findShulkerInv(Minecraft mc) {
+        for (int i = 0; i < 36; i++) {
+            if (shTried.contains(i)) continue;
+            if (isShulker(mc.player.getInventory().getItem(i))) return i;
+        }
+        return -1;
+    }
+
+    // -1: davom etmoqda, 0: tugadi (blok olinmadi), 1: tugadi (blok olindi)
+    static int takeStep(Minecraft mc, boolean shulkersToo) {
+        if (!isContainerScreen(mc)) return 0;
+        AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
+        int cs = menu.slots.size() - 36;
+        if (cs <= 0) return 0;
+
+        if (takeWait > 0) {
+            takeWait--;
+            return -1;
+        }
+
+        if (takenStacks < TAKE_BLOCK_STACKS) {
+            int idx = findBlockSlot(menu, cs);
+            if (idx >= 0 && room(mc, menu.getSlot(idx).getItem()) > 0) {
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, idx, 0, ClickType.QUICK_MOVE, mc.player);
+                takenStacks++;
+                takeWait = 2;
+                return -1;
+            }
+        }
+
+        if (takenStacks > 0) return 1;
+
+        if (shulkersToo && shTaken < TAKE_SHULKERS) {
+            int idx = findShulkerSlot(menu, cs);
+            if (idx >= 0 && room(mc, menu.getSlot(idx).getItem()) > 0) {
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, idx, 0, ClickType.QUICK_MOVE, mc.player);
+                shTaken++;
+                takeWait = 2;
+                return -1;
+            }
+        }
+        return 0;
+    }
+
+    static void tickStorage(Minecraft mc) {
+        if (sst == SS_CMD) {
+            mc.getConnection().sendCommand("team echest");
+            sst = SS_WAIT_TEAM;
+            t = 0;
+            return;
+        }
+
+        if (sst == SS_WAIT_TEAM) {
+            t++;
+            if (isContainerScreen(mc)) {
+                sst = SS_TAKE;
+                t = 0;
+                takenStacks = 0;
+                shTaken = 0;
+                takeWait = 3;
+                return;
+            }
+            if (t > 80) gotoEnderchest(mc);
+            return;
+        }
+
+        if (sst == SS_TAKE) {
+            if (!isContainerScreen(mc)) {
+                t++;
+                if (t > 30) {
+                    if (src == 0) gotoEnderchest(mc);
+                    else stop("blok topilmadi");
+                }
+                return;
+            }
+
+            int r = takeStep(mc, true);
+            if (r == -1) return;
+
+            mc.player.closeContainer();
+            t = 0;
+
+            if (r == 1) {
+                sst = SS_DONE;
+            } else if (shTaken > 0) {
+                sst = SS_SHULKER;
+                shTried.clear();
+            } else if (src == 0) {
+                gotoEnderchest(mc);
+            } else {
+                stop("blok topilmadi");
+            }
+            return;
+        }
+                if (sst == SS_SHULKER) {
+            if (mc.screen != null) {
+                mc.player.closeContainer();
+                return;
+            }
+            int i = findShulkerInv(mc);
+            if (i < 0) {
+                stop("shulkerlarda blok topilmadi");
+                return;
+            }
+            shIdx = i;
+            shSel = mc.player.getInventory().getSelectedSlot();
+            shSwapped = i != shSel;
+            if (shSwapped) swapInv(mc, i, shSel);
+            sst = SS_SH_WAIT;
+            t = 0;
+            return;
+        }
+
+        if (sst == SS_SH_WAIT) {
+            t++;
+            if (isContainerScreen(mc)) {
+                sst = SS_SH_TAKE;
+                t = 0;
+                takenStacks = 0;
+                takeWait = 3;
+                return;
+            }
+            if (mc.screen != null) return;
+            // tepaga 45 gradus qarab, ong tugma bosgandek ochamiz
+            mc.player.setXRot(approach(mc.player.getXRot(), -45f, 6f));
+            if (t > 8 && t % 12 == 0 && Math.abs(mc.player.getXRot() + 45f) < 3f) {
+                mc.gameMode.useItem(mc.player, InteractionHand.MAIN_HAND);
+                mc.player.swing(InteractionHand.MAIN_HAND);
+            }
+            if (t > 80) {
+                if (shSwapped) swapInv(mc, shIdx, shSel);
+                shTried.add(shIdx);
+                sst = SS_SHULKER;
+                t = 0;
+            }
+            return;
+        }
+
+        if (sst == SS_SH_TAKE) {
+            int r = takeStep(mc, false);
+            if (r == -1) return;
+            mc.player.closeContainer();
+            if (shSwapped) swapInv(mc, shIdx, shSel);
+            shTried.add(shIdx);
+            t = 0;
+            if (r == 1) sst = SS_DONE;
+            else sst = SS_SHULKER;
+            return;
+        }
+
+        if (sst == SS_DONE) {
+            t++;
+            if (t >= 6) afterStorage(mc);
         }
     }
 
@@ -304,9 +635,12 @@ public class ExampleModClient implements ClientModInitializer {
             tickOpen(mc);
         } else if (state == TRADE) {
             tickTrade(mc);
+        } else if (state == STORAGE) {
+            tickStorage(mc);
         }
     }
-        // ===== YORDAM: o'yinchi o'zi o'tadi, mod yo'lni yozib oladi =====
+
+    // ===== YORDAM: o'yinchi o'zi o'tadi, mod yo'lni yozib oladi =====
     static void tickHelp(Minecraft mc) {
         helpTick++;
         if (helpTick % 60 == 0) msg("YORDAM KERAK: yo'ldan o'zingiz o'ting");
@@ -317,10 +651,11 @@ public class ExampleModClient implements ClientModInitializer {
         if (Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz) > 1.5) {
             rec.add(new double[]{mc.player.getX(), mc.player.getY(), mc.player.getZ()});
         }
-        if (horiz(mc, STATIONS[station]) < 2.2) {
-            learned.put((fromStation + 1) * 10 + station, new ArrayList<>(rec));
+        if (horiz(mc, curTarget) < arriveDist() + 0.3) {
+            learned.put(walkKey, new ArrayList<>(rec));
             msg("Yo'l eslab qolindi");
-            state = OPEN;
+            curLoc = destId;
+            state = arriveState;
             t = 0;
         }
     }
@@ -331,15 +666,38 @@ public class ExampleModClient implements ClientModInitializer {
             stopKeys(mc);
             return;
         }
-        double[] c = route.get(routeIdx);
-        boolean last = routeIdx == route.size() - 1;
+        ItemEntity loot = findLoot(mc);
+        boolean chase = loot != null;
+        double[] c;
+        boolean last;
+        if (chase) {
+            lootTicks++;
+            if (lootTicks > 160) {
+                ignored.add(loot.getId());
+                lootTicks = 0;
+                return;
+            }
+            c = new double[]{loot.getX(), loot.getY(), loot.getZ()};
+            last = true;
+        } else {
+            lootTicks = 0;
+            c = route.get(routeIdx);
+            last = routeIdx == route.size() - 1;
+        }
         double dx = c[0] - mc.player.getX();
         double dz = c[2] - mc.player.getZ();
         double dist = Math.sqrt(dx * dx + dz * dz);
-        if (dist < (last ? 2.0 : 1.5)) {
+        if (chase) {
+            if (dist < 0.7) {
+                stopKeys(mc);
+                lootTicks += 4;
+                return;
+            }
+        } else if (dist < (last ? arriveDist() : 1.5)) {
             if (last) {
                 stopKeys(mc);
-                state = OPEN;
+                curLoc = destId;
+                state = arriveState;
                 t = 0;
             } else {
                 routeIdx++;
@@ -406,8 +764,7 @@ public class ExampleModClient implements ClientModInitializer {
         mc.options.keySprint.setDown(true);
         mc.options.keyJump.setDown(mc.player.onGround()); // sakrab yugurish
     }
-
-    // ===== VILLAGERNI OCHISH (silliq qarab) =====
+        // ===== VILLAGERNI OCHISH (silliq qarab, qo'l qimirlab) =====
     static void tickOpen(Minecraft mc) {
         if (mc.screen instanceof MerchantScreen) {
             state = TRADE;
@@ -415,7 +772,7 @@ public class ExampleModClient implements ClientModInitializer {
             ph = 0;
             wait = 3;
             pending = 0;
-            sub = 0;
+            poll = 0;
             budget = BLOCK_BUDGET;
             spaceFull = false;
             did = false;
@@ -430,18 +787,41 @@ public class ExampleModClient implements ClientModInitializer {
             stop("villager topilmadi");
             return;
         }
+        // yaqinda yerda ruda/item yotgan bo'lsa, avval shuni olamiz
+        if (lootDetours < 6 && findLoot(mc) != null) {
+            lootDetours++;
+            resumeWalk(mc);
+            return;
+        }
         Entity v = nearestVillager(mc);
         if (v == null) {
             if (t > 80) stop("villager topilmadi");
             return;
         }
-        boolean aimed = lookAt(mc, v, 4.0f);
+        boolean aimed = lookAtPoint(mc, v.getX(), v.getY() + v.getBbHeight() * 0.6, v.getZ(), 4.0f);
         if (aimed && t % 8 == 0) {
             mc.gameMode.interact(mc.player, v, InteractionHand.MAIN_HAND);
+            mc.player.swing(InteractionHand.MAIN_HAND);
         }
     }
 
     // ===== TRADE =====
+    static int findTarget(AbstractContainerMenu menu, ItemStack carried) {
+        int total = menu.slots.size();
+        int from = total - 36;
+        for (int i = from; i < total; i++) {
+            ItemStack st = menu.getSlot(i).getItem();
+            if (!st.isEmpty() && ItemStack.isSameItemSameComponents(st, carried)
+                    && st.getCount() + carried.getCount() <= st.getMaxStackSize()) {
+                return i;
+            }
+        }
+        for (int i = from; i < total; i++) {
+            if (menu.getSlot(i).getItem().isEmpty()) return i;
+        }
+        return -1;
+    }
+
     static void tickTrade(Minecraft mc) {
         if (!(mc.screen instanceof MerchantScreen screen)) {
             state = OPEN;
@@ -459,9 +839,25 @@ public class ExampleModClient implements ClientModInitializer {
             wait--;
             return;
         }
+        boolean fast = station == 2; // comprest villagerida kutish minimal
+
+        // kursorda qolgan narsa bo'lsa, inventarga joylaymiz (yerga tushmasligi uchun)
+        if (!menu.getCarried().isEmpty()) {
+            int target = findTarget(menu, menu.getCarried());
+            if (target < 0) {
+                stop("inventar to'ldi");
+                return;
+            }
+            mc.gameMode.handleInventoryMouseClick(menu.containerId, target, 0, ClickType.PICKUP, mc.player);
+            wait = 0;
+            return;
+        }
 
         if (ph == 0) { // keyingi mos trade'ni topish
-            while (ti < size && !accept(menu.getOffers().get(ti), station)) ti++;
+            while (ti < size && !(accept(menu.getOffers().get(ti), station)
+                    && hasCost(mc, menu.getOffers().get(ti)))) {
+                ti++;
+            }
             if (ti >= size || (station == 0 && budget <= 0)) {
                 // comprest villageri: yangi hosil bo'lgan itemlar uchun qayta aylanish
                 if (station == 2 && passProgress && hasWork(mc, 2)) {
@@ -474,23 +870,31 @@ public class ExampleModClient implements ClientModInitializer {
             }
             mc.getConnection().send(new ServerboundSelectTradePacket(ti));
             ph = 1;
-            wait = 4;
+            poll = 0;
+            wait = 1;
             return;
         }
 
-        if (ph == 1) { // nechta trade qilish mumkinligini hisoblash
-            did = false;
+        if (ph == 1) { // server kirish slotiga item qo'yishini kutamiz, keyin hisoblaymiz
             MerchantOffer o = menu.getOffers().get(ti);
             ItemStack input = menu.getSlot(0).getItem();
+            boolean has = !input.isEmpty() && input.is(o.getCostA().getItem());
+            if (!has) {
+                poll++;
+                if (poll < 10) return;
+                ti++;
+                ph = 0;
+                return;
+            }
+            did = false;
             int c = o.getCostA().getCount();
             int r = o.getResult().getCount();
-            int avail = 0;
-            if (!input.isEmpty() && input.is(o.getCostA().getItem())) avail = input.getCount() / c;
+            int avail = input.getCount() / c;
             if (avail <= 0) {
                 ph = 3;
                 return;
             }
-            int roomTrades = Math.max(0, (room(mc, o.getResult().getItem()) - RESERVE) / r);
+            int roomTrades = room(mc, o.getResult()) / r;
             int n = Math.min(avail, roomTrades);
             if (station == 0) n = Math.min(n, budget);
             if (n <= 0) {
@@ -503,51 +907,23 @@ public class ExampleModClient implements ClientModInitializer {
             if (n == avail) {
                 mc.gameMode.handleInventoryMouseClick(menu.containerId, 2, 0, ClickType.QUICK_MOVE, mc.player);
                 ph = 3;
-                wait = 3;
+                wait = fast ? 1 : 2;
             } else {
                 pending = n;
-                sub = 0;
                 ph = 2;
             }
             return;
         }
 
         if (ph == 2) { // bittalab trade (joy yoki limit yetmasa)
-            if (pending <= 0) {
+            if (pending <= 0 || !menu.getSlot(2).hasItem()) {
+                pending = 0;
                 ph = 3;
                 return;
             }
-            if (sub == 0) {
-                if (!menu.getSlot(2).hasItem()) {
-                    pending = 0;
-                    return;
-                }
-                mc.gameMode.handleInventoryMouseClick(menu.containerId, 2, 0, ClickType.PICKUP, mc.player);
-                sub = 1;
-                wait = 1;
-            } else {
-                ItemStack carried = menu.getCarried();
-                int target = -1;
-                for (int i = 3; i < 39 && target < 0; i++) {
-                    ItemStack st = menu.getSlot(i).getItem();
-                    if (!st.isEmpty() && st.is(carried.getItem())
-                            && st.getCount() + carried.getCount() <= st.getMaxStackSize()) {
-                        target = i;
-                    }
-                }
-                for (int i = 3; i < 39 && target < 0; i++) {
-                    if (menu.getSlot(i).getItem().isEmpty()) target = i;
-                }
-                if (target < 0) {
-                    pending = 0;
-                    spaceFull = true;
-                    return;
-                }
-                mc.gameMode.handleInventoryMouseClick(menu.containerId, target, 0, ClickType.PICKUP, mc.player);
-                pending--;
-                sub = 0;
-                wait = 1;
-            }
+            mc.gameMode.handleInventoryMouseClick(menu.containerId, 2, 0, ClickType.PICKUP, mc.player);
+            pending--;
+            wait = 1;
             return;
         }
 
@@ -565,9 +941,9 @@ public class ExampleModClient implements ClientModInitializer {
             }
             did = false;
             ph = 0;
-            wait = 2;
+            wait = fast ? 0 : 1;
         }
-                        }
+                                                      }
         // ---------- kirish nuqtasi ----------
     @Override
     public void onInitializeClient() {
@@ -580,57 +956,117 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     // ---------- Menyu ----------
+    static int menuTab = 0; // 0 = vileger, 1 = enderchest
+
+    static String fmt(double v) {
+        return String.valueOf(Math.round(v * 10.0) / 10.0);
+    }
+
+    static void parseInto(EditBox b, double[] arr, int i) {
+        if (b == null) return;
+        String v = b.getValue().trim().replace(',', '.');
+        if (v.isEmpty()) return;
+        try {
+            arr[i] = Double.parseDouble(v);
+        } catch (Exception e) {
+            // noto'g'ri qiymat e'tiborsiz qoldiriladi
+        }
+    }
+
     static class AutoTradeScreen extends Screen {
         private final EditBox[][] boxes = new EditBox[N][3];
+        private final EditBox[] eb = new EditBox[3];
 
         AutoTradeScreen() {
             super(Component.literal("AutoTrade"));
+        }
+
+        private void saveBoxes() {
+            if (menuTab == 0) {
+                for (int s = 0; s < N; s++) {
+                    for (int i = 0; i < 3; i++) {
+                        parseInto(boxes[s][i], STATIONS[s], i);
+                    }
+                }
+            } else {
+                for (int i = 0; i < 3; i++) {
+                    parseInto(eb[i], ECH, i);
+                }
+            }
         }
 
         @Override
         protected void init() {
             int cx = this.width / 2;
             String[] hints = {"X", "Y", "Z"};
-            for (int s = 0; s < N; s++) {
-                int y = 20 + s * 30;
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal(menuTab == 0 ? "[Vileger]" : "Vileger"), btn -> {
+                        saveBoxes();
+                        menuTab = 0;
+                        this.rebuildWidgets();
+                    }).bounds(cx - 105, 6, 100, 18).build());
+            this.addRenderableWidget(Button.builder(
+                    Component.literal(menuTab == 1 ? "[Enderchest]" : "Enderchest"), btn -> {
+                        saveBoxes();
+                        menuTab = 1;
+                        this.rebuildWidgets();
+                    }).bounds(cx + 5, 6, 100, 18).build());
+
+            int by;
+            if (menuTab == 0) {
+                for (int s = 0; s < N; s++) {
+                    int y = 32 + s * 26;
+                    for (int i = 0; i < 3; i++) {
+                        EditBox b = new EditBox(this.font, cx - 130 + i * 62, y, 58, 20, Component.literal(hints[i]));
+                        b.setHint(Component.literal(NAMES[s].substring(0, 1) + hints[i]));
+                        b.setMaxLength(12);
+                        if (STATIONS[s][0] != 0 || STATIONS[s][1] != 0 || STATIONS[s][2] != 0) {
+                            b.setValue(fmt(STATIONS[s][i]));
+                        }
+                        boxes[s][i] = b;
+                        this.addRenderableWidget(b);
+                    }
+                    final int row = s;
+                    this.addRenderableWidget(Button.builder(Component.literal("Joyim"), btn -> {
+                        Minecraft mc = Minecraft.getInstance();
+                        if (mc.player == null) return;
+                        boxes[row][0].setValue(fmt(mc.player.getX()));
+                        boxes[row][1].setValue(fmt(mc.player.getY()));
+                        boxes[row][2].setValue(fmt(mc.player.getZ()));
+                    }).bounds(cx + 60, y, 50, 20).build());
+                }
+                by = 32 + N * 26 + 4;
+            } else {
+                int y = 40;
                 for (int i = 0; i < 3; i++) {
                     EditBox b = new EditBox(this.font, cx - 130 + i * 62, y, 58, 20, Component.literal(hints[i]));
-                    b.setHint(Component.literal(NAMES[s].substring(0, 1) + hints[i]));
+                    b.setHint(Component.literal("E" + hints[i]));
                     b.setMaxLength(12);
-                    if (STATIONS[s][0] != 0 || STATIONS[s][1] != 0 || STATIONS[s][2] != 0) {
-                        b.setValue(String.valueOf(Math.round(STATIONS[s][i] * 10.0) / 10.0));
-                    }
-                    boxes[s][i] = b;
+                    if (echSet()) b.setValue(fmt(ECH[i]));
+                    eb[i] = b;
                     this.addRenderableWidget(b);
                 }
-                final int row = s;
                 this.addRenderableWidget(Button.builder(Component.literal("Joyim"), btn -> {
                     Minecraft mc = Minecraft.getInstance();
                     if (mc.player == null) return;
-                    boxes[row][0].setValue(String.valueOf(Math.round(mc.player.getX() * 10.0) / 10.0));
-                    boxes[row][1].setValue(String.valueOf(Math.round(mc.player.getY() * 10.0) / 10.0));
-                    boxes[row][2].setValue(String.valueOf(Math.round(mc.player.getZ() * 10.0) / 10.0));
+                    eb[0].setValue(fmt(mc.player.getX()));
+                    eb[1].setValue(fmt(mc.player.getY()));
+                    eb[2].setValue(fmt(mc.player.getZ()));
                 }).bounds(cx + 60, y, 50, 20).build());
+                by = 72;
             }
-            int by = 20 + N * 30 + 5;
+
             this.addRenderableWidget(Button.builder(Component.literal("START"), btn -> {
-                try {
-                    for (int s = 0; s < N; s++) {
-                        for (int i = 0; i < 3; i++) {
-                            STATIONS[s][i] = Double.parseDouble(boxes[s][i].getValue().trim());
-                        }
-                    }
-                } catch (Exception e) {
-                    msg("Koordinata noto'g'ri");
-                    return;
-                }
+                saveBoxes();
                 Minecraft.getInstance().setScreen(null);
                 start();
             }).bounds(cx - 60, by, 55, 20).build());
             this.addRenderableWidget(Button.builder(Component.literal("STOP"), btn -> {
+                saveBoxes();
                 Minecraft.getInstance().setScreen(null);
                 stop("menyudan");
             }).bounds(cx + 5, by, 55, 20).build());
         }
     }
-}
+                                             }
