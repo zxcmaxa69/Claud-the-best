@@ -1010,8 +1010,9 @@ public class ExampleModClient implements ClientModInitializer {
         int from = total - 36;
         for (int i = from; i < total; i++) {
             ItemStack st = menu.getSlot(i).getItem();
+            // to'liq bo'lmagan stakni avval to'ldiramiz (yangi slot egallamaslik uchun)
             if (!st.isEmpty() && ItemStack.isSameItemSameComponents(st, carried)
-                    && st.getCount() + carried.getCount() <= st.getMaxStackSize()) {
+                    && st.getCount() < st.getMaxStackSize()) {
                 return i;
             }
         }
@@ -1269,4 +1270,4 @@ public class ExampleModClient implements ClientModInitializer {
             }).bounds(cx + 5, by, 55, 20).build());
         }
     }
-                    }
+                }
