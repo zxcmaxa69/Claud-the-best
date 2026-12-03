@@ -1,4 +1,3 @@
-
 package com.example.client;
 
 import net.fabricmc.api.ClientModInitializer;
@@ -201,9 +200,6 @@ public class ExampleModClient implements ClientModInitializer {
             flyPhase = 0;
             flyFails = 0;
             flyCool = 5;
-            
-            flyFails = 0;
-            flyCool = 5;
         }
 
         if (flyPhase == 0) {
@@ -402,7 +398,6 @@ public class ExampleModClient implements ClientModInitializer {
         mc.options.keyUp.setDown(false);
         mc.options.keyJump.setDown(false);
         mc.options.keySprint.setDown(false);
-        
     }
 
     static boolean in(Item it, Item[] arr) {
@@ -603,7 +598,6 @@ public class ExampleModClient implements ClientModInitializer {
                         if (d < bd) {
                             bd = d;
                             best = p;
-    
                         }
                     }
                 }
@@ -804,7 +798,6 @@ public class ExampleModClient implements ClientModInitializer {
                 takenStacks++;
                 takeWait = 2;
                 return -1;
-            
             }
         }
         return takenStacks > 0 ? 1 : 0;
@@ -1009,36 +1002,6 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
 
-        if (sst == SS_REOPEN) {
-            t++;
-            if (isContainerScreen(mc)) {
-                sst = SS_TAKE;
-                t = 0;
-                takeWait = 2;
-                return;
-            }
-            if (t > 30) {
-                if (gotBlocks) {
-                    sst = SS_DONE;
-                    t = 0;
-                } else {
-                    shChestTried.add(shChestSlot);
-                    sst = SS_TAKE;
-                    t = 0;
-                }
-            }
-            return;
-        }
-
-        if (sst == SS_DONE) {
-            afterStorage(mc);
-        }
-                                    }
-    
-            t = 0;
-            return;
-        }
-
         // omborni qayta ochamiz, shulkerni joyiga qo'yish uchun
         if (sst == SS_REOPEN) {
             if (isContainerScreen(mc)) {
@@ -1235,7 +1198,6 @@ public class ExampleModClient implements ClientModInitializer {
         double dz = c[2] - mc.player.getZ();
         double dist = Math.sqrt(dx * dx + dz * dz);
         if (chase) {
-            
             if (dist < 0.7) {
                 stopKeys(mc);
                 lootTicks += 4;
@@ -1436,7 +1398,6 @@ public class ExampleModClient implements ClientModInitializer {
                 ph = 0;
                 return;
             }
-            
             did = false;
             int c = o.getCostA().getCount();
             int r = o.getResult().getCount();
@@ -1637,7 +1598,6 @@ public class ExampleModClient implements ClientModInitializer {
                             .bounds(cx - 130, y, 200, 20).build();
                     lbl.active = false;
                     this.addRenderableWidget(lbl);
-                
                     final int di = idx;
                     this.addRenderableWidget(Button.builder(Component.literal("X"), btn -> {
                         if (di < JUNK.size()) {
