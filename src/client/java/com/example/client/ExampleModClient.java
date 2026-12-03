@@ -123,7 +123,7 @@ public class ExampleModClient implements ClientModInitializer {
     static boolean minerWithPeople = false; // "Odam bilan": warpda odam bo'lsa keyingisiga o'tadi
     static boolean minerAuto = true;        // block tugasa o'zi mine'ga boradi
     static int smode = SM_BLOCKS, mst = 0, mtick = 0, warpIdx = 0, depKeep = 0, depMenuId = -1, depMoved = 0;
-    static int mineTicks = 0, noTargetTicks = 0, fullCooldown = 0, junkMineTick = 0, mineLootTicks = 0;
+    static int mineTicks = 0, noTargetTicks = 0, fullCooldown = 0, junkMineTick = 0, mineLootTicks = 0, mineStuck = 0;
     static boolean mineDone = false;
     static BlockPos mineTarget = null;
     static Set<Long> mineBad = new HashSet<>();
@@ -467,16 +467,50 @@ public class ExampleModClient implements ClientModInitializer {
         return Math.abs(dyaw) < 2.5f && Math.abs(dp) < 2.5f;
     }
 
+    // Oldimizda bir blokli pog'ona bo'lsa true (sakrab chiqsa bo'ladi)
+    static boolean needStepUp(Minecraft mc) {
+        LocalPlayer p = mc.player;
+        double vx = -Math.sin(Math.toRadians(p.getYRot()));
+        double vz = Math.cos(Math.toRadians(p.getYRot()));
+        BlockPos a = BlockPos.containing(p.getX() + vx * 0.8, p.getY() + 0.1, p.getZ() + vz * 0.8);
+        if (mc.level.getBlockState(a).getCollisionShape(mc.level, a).isEmpty()) return false;
+        BlockPos b = a.above();
+        BlockPos c = a.above(2);
+        return mc.level.getBlockState(b).getCollisionShape(mc.level, b).isEmpty()
+                && mc.level.getBlockState(c).getCollisionShape(mc.level, c).isEmpty();
+    }
+
+    // Yo'lni to'sib turgan, sindirsa bo'ladigan blok (yo'q bo'lsa null)
+    static BlockPos obstacleAhead(Minecraft mc) {
+        LocalPlayer p = mc.player;
+        double vx = -Math.sin(Math.toRadians(p.getYRot()));
+        double vz = Math.cos(Math.toRadians(p.getYRot()));
+        double[] ds = {0.9, 1.4};
+        double[] dys = {1.1, 0.1};
+        for (double dd : ds) {
+            for (double dy : dys) {
+                BlockPos q = BlockPos.containing(p.getX() + vx * dd, p.getY() + dy, p.getZ() + vz * dd);
+                var st = mc.level.getBlockState(q);
+                if (!st.getCollisionShape(mc.level, q).isEmpty() && st.getDestroySpeed(mc.level, q) >= 0
+                        && st.getFluidState().isEmpty()) {
+                    return q;
+                }
+            }
+        }
+        return null;
+    }
+
     static void tickMine(Minecraft mc) {
         if (mc.screen != null) return;
+        LocalPlayer p = mc.player;
         int pk = findPickSlot(mc);
         if (pk < 0) {
             stop("kirka yo'q");
             return;
         }
-        if (!in(mc.player.getMainHandItem().getItem(), PICKS)) {
-            int sel = mc.player.getInventory().getSelectedSlot();
-            if (pk < 9) mc.player.getInventory().setSelectedSlot(pk);
+        if (!in(p.getMainHandItem().getItem(), PICKS)) {
+            int sel = p.getInventory().getSelectedSlot();
+            if (pk < 9) p.getInventory().setSelectedSlot(pk);
             else swapInv(mc, pk, sel);
             return;
         }
@@ -494,84 +528,126 @@ public class ExampleModClient implements ClientModInitializer {
                 junkMineTick = 0;
                 int js = findJunkSlot(mc);
                 if (js >= 0) {
-                    mc.gameMode.handleInventoryMouseClick(mc.player.inventoryMenu.containerId,
-                            menuSlot(js), 1, ClickType.THROW, mc.player);
+                    mc.gameMode.handleInventoryMouseClick(p.inventoryMenu.containerId,
+                            menuSlot(js), 1, ClickType.THROW, p);
                 }
             }
         }
+
+        // maqsad: yerga tushgan block yoki qazish kerak bo'lgan block
         ItemEntity loot = findLoot(mc);
-        if (loot != null) { // yerga tushgan blocklarni yig'ib olamiz
+        boolean isLoot = loot != null;
+        double gx;
+        double gy;
+        double gz;
+        if (isLoot) {
             mineLootTicks++;
             if (mineLootTicks > 160) {
                 ignored.add(loot.getId());
                 mineLootTicks = 0;
                 return;
             }
-            double ldx = loot.getX() - mc.player.getX();
-            double ldz = loot.getZ() - mc.player.getZ();
-            if (Math.sqrt(ldx * ldx + ldz * ldz) < 0.7) {
-                stopKeys(mc);
-                mineLootTicks += 4;
-                return;
+            gx = loot.getX();
+            gy = p.getEyeY();
+            gz = loot.getZ();
+        } else {
+            mineLootTicks = 0;
+            if (mineTarget != null && (mineBad.contains(mineTarget.asLong()) || !isMineBlock(mc, mineTarget))) {
+                mineTarget = null;
             }
-            lookSmooth(mc, loot.getX(), mc.player.getEyeY(), loot.getZ());
-            mc.options.keyUp.setDown(true);
-            mc.options.keySprint.setDown(false);
-            mc.options.keyJump.setDown(mc.player.horizontalCollision && mc.player.onGround());
-            return;
-        }
-        mineLootTicks = 0;
-        if (mineTarget != null && (mineBad.contains(mineTarget.asLong()) || !isMineBlock(mc, mineTarget))) {
-            mineTarget = null;
-        }
-        if (mineTarget == null) {
-            stopKeys(mc);
-            mineTarget = findMineTarget(mc, noTargetTicks > 60 ? 24 : 10);
-            mineTicks = 0;
             if (mineTarget == null) {
-                noTargetTicks++;
-                mc.player.setYRot(mc.player.getYRot() + 6f); // atrofga qarab qidiramiz
-                if (noTargetTicks > 200) {
-                    msg("Mine'da blok qolmadi");
-                    mineDone = true;
-                    noTargetTicks = 0;
+                mineTarget = findMineTarget(mc, noTargetTicks > 60 ? 24 : 10);
+                mineTicks = 0;
+                mineStuck = 0;
+                if (mineTarget == null) {
+                    noTargetTicks++;
+                    stopKeys(mc);
+                    p.setYRot(p.getYRot() + 6f); // atrofga qarab qidiramiz
+                    if (noTargetTicks > 200) {
+                        msg("Mine'da blok qolmadi");
+                        mineDone = true;
+                        noTargetTicks = 0;
+                    }
+                    return;
                 }
+                noTargetTicks = 0;
+            }
+            mineTicks++;
+            if (mineTicks > 900) {
+                mineBad.add(mineTarget.asLong());
+                mineTarget = null;
                 return;
             }
-            noTargetTicks = 0;
+            gx = mineTarget.getX() + 0.5;
+            gy = mineTarget.getY() + 0.5;
+            gz = mineTarget.getZ() + 0.5;
         }
-        mineTicks++;
-        if (mineTicks > 600) {
-            mineBad.add(mineTarget.asLong());
-            mineTarget = null;
-            return;
-        }
-        boolean aimed = lookSmooth(mc, mineTarget.getX() + 0.5, mineTarget.getY() + 0.5,
-                mineTarget.getZ() + 0.5);
-        if (!aimed) {
-            mc.options.keyUp.setDown(false);
-            return;
-        }
+
+        boolean aimed = lookSmooth(mc, gx, gy, gz);
+        Vec3 eye = p.getEyePosition();
+        double dh = Math.sqrt((gx - eye.x) * (gx - eye.x) + (gz - eye.z) * (gz - eye.z));
+        double d3 = Math.sqrt(dh * dh + (gy - eye.y) * (gy - eye.y));
+        boolean forward = true;
+        boolean breaking = false;
+
+        if (p.horizontalCollision) mineStuck++;
+        else if (mineStuck > 0) mineStuck--;
+
+        // nishon ostidagi blokni qazish (maqsad yoki yo'ldagi to'siq)
         if (mc.hitResult instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) {
             BlockPos hp = bhr.getBlockPos();
-            if (!hp.equals(mineTarget)) { // yo'lda to'siq blok bor
-                var hs = mc.level.getBlockState(hp);
-                if (hs.getDestroySpeed(mc.level, hp) < 0 || !hs.getFluidState().isEmpty()) {
+            boolean isTarget = !isLoot && hp.equals(mineTarget);
+            var hs = mc.level.getBlockState(hp);
+            boolean unbreakable = hs.getDestroySpeed(mc.level, hp) < 0 || !hs.getFluidState().isEmpty();
+            if (!isTarget && unbreakable) {
+                if (!isLoot) {
                     mineBad.add(mineTarget.asLong());
                     mineTarget = null;
                     return;
                 }
+            } else if (aimed) {
+                if (mc.gameMode.continueDestroyBlock(hp, bhr.getDirection())) {
+                    p.swing(InteractionHand.MAIN_HAND);
+                }
+                breaking = true;
+                if (eye.distanceTo(Vec3.atCenterOf(hp)) <= (isTarget ? 3.0 : 1.9)) forward = false;
             }
-            mc.options.keyUp.setDown(false);
-            mc.options.keyJump.setDown(false);
-            if (mc.gameMode.continueDestroyBlock(hp, bhr.getDirection())) {
-                mc.player.swing(InteractionHand.MAIN_HAND);
-            }
-        } else { // uzoq: yaqinlashamiz
-            mc.options.keyUp.setDown(true);
-            mc.options.keySprint.setDown(false);
-            mc.options.keyJump.setDown(mc.player.horizontalCollision && mc.player.onGround());
         }
+
+        // yo'lda tiqilib qolsak, oldimizdagi blokni sindiramiz
+        if (mineStuck > 10 && !breaking && !needStepUp(mc)) {
+            BlockPos ob = obstacleAhead(mc);
+            if (ob != null) {
+                boolean ok = lookSmooth(mc, ob.getX() + 0.5, ob.getY() + 0.5, ob.getZ() + 0.5);
+                if (ok && mc.hitResult instanceof BlockHitResult b2 && b2.getType() == HitResult.Type.BLOCK) {
+                    if (mc.gameMode.continueDestroyBlock(b2.getBlockPos(), b2.getDirection())) {
+                        p.swing(InteractionHand.MAIN_HAND);
+                    }
+                }
+                mc.options.keyUp.setDown(false);
+                mc.options.keySprint.setDown(false);
+                mc.options.keyJump.setDown(false);
+                return;
+            } else if (mineStuck > 40) { // baribir o'tolmadik: boshqa maqsad
+                if (isLoot) ignored.add(loot.getId());
+                else {
+                    mineBad.add(mineTarget.asLong());
+                    mineTarget = null;
+                }
+                mineStuck = 0;
+                return;
+            }
+        }
+
+        // to'xtamasdan yuramiz: faqat blokni qazib turgan paytdagina qadam to'xtaydi
+        if (isLoot && dh < 0.7) {
+            forward = false;
+            mineLootTicks += 4;
+        }
+        if (!isLoot && dh < 1.2) forward = false;
+        mc.options.keyUp.setDown(forward);
+        mc.options.keySprint.setDown(forward && d3 > 7.0);
+        mc.options.keyJump.setDown(forward && p.horizontalCollision && p.onGround() && needStepUp(mc));
     }
 
     // ---------- ELYTRA ----------
@@ -579,10 +655,13 @@ public class ExampleModClient implements ClientModInitializer {
     static String elytraMsg = null;
     static int flyPhase = 0, flyTick = 0, flyFails = 0, flyCool = 0, flyTakeoffs = 0;
     static boolean wasGliding = false;
-    static final double FLY_MIN_DIST = 35.0; // shundan yaqin bo'lsa uchmaydi, yurib boradi
+    static final double FLY_MIN_DIST = 14.0; // shundan yaqin bo'lsa uchmaydi, yurib boradi
+    static int fireCool = 0;
+    static double flyStartY = 0;
 
     static boolean elytraUsable(ItemStack st) {
-        return !st.isEmpty() && st.getItem() == Items.ELYTRA && st.getMaxDamage() - st.getDamageValue() > 1;
+        return !st.isEmpty() && st.getItem() == Items.ELYTRA
+                && (!st.isDamageableItem() || st.getMaxDamage() - st.getDamageValue() > 1);
     }
 
     static boolean elytraWorn(Minecraft mc) {
@@ -617,6 +696,30 @@ public class ExampleModClient implements ClientModInitializer {
         msg(why);
     }
 
+    static int rocketSlot(Minecraft mc) {
+        for (int i = 0; i < 36; i++) {
+            if (mc.player.getInventory().getItem(i).getItem() == Items.FIREWORK_ROCKET) return i;
+        }
+        return -1;
+    }
+
+    // Firework raketani qo'lga olish
+    static boolean prepRocket(Minecraft mc) {
+        if (mc.player.getMainHandItem().getItem() == Items.FIREWORK_ROCKET) return true;
+        int idx = rocketSlot(mc);
+        if (idx < 0) return false;
+        int sel = mc.player.getInventory().getSelectedSlot();
+        if (idx < 9) mc.player.getInventory().setSelectedSlot(idx);
+        else swapInv(mc, idx, sel);
+        return true;
+    }
+
+    static void useRocket(Minecraft mc) {
+        if (!prepRocket(mc)) return;
+        mc.gameMode.useItem(mc.player, InteractionHand.MAIN_HAND);
+        mc.player.swing(InteractionHand.MAIN_HAND);
+    }
+
     // Yerdan pastga qancha blok bo'sh (maksimum 48)
     static int groundDist(Minecraft mc) {
         for (int d = 1; d <= 48; d++) {
@@ -635,25 +738,40 @@ public class ExampleModClient implements ClientModInitializer {
         float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
 
         if (p.isFallFlying()) {
+            if (!wasGliding) {
+                flyStartY = p.getY();
+                msg("Elytra: uchmoqda");
+            }
             wasGliding = true;
             flyPhase = 0;
             stopKeys(mc);
+            if (fireCool > 0) fireCool--;
             Vec3 v = p.getDeltaMovement();
             double speed = Math.sqrt(v.x * v.x + v.z * v.z);
             double above = p.getY() - (tgt[1] + 1.0);
+            boolean haveRocket = rocketSlot(mc) >= 0;
+            boolean near = hd < arriveDist() + 3.0;
+            boolean landing = near || (above > 0 && hd < above * 5.0 + 14.0);
             float pitch;
-            if (hd < arriveDist() + 3.0 || !clear(mc, p.getYRot(), 8.0)) {
-                pitch = 65f; // yaqin yoki to'siq: tez pastga tushib qo'nish
-            } else if (above > 0 && hd < above * 6.0 + 12.0) {
-                // to'g'ri siljib borib vileger joyiga qo'nadigan burchak
-                pitch = (float) Math.toDegrees(Math.atan2(above, hd));
-                pitch = Math.max(8f, Math.min(65f, pitch));
+            if (!clear(mc, p.getYRot(), 8.0)) {
+                pitch = near ? 65f : -45f; // to'siq: yuqoriga ko'tarilish yoki qo'nish
+            } else if (landing) {
+                pitch = (float) Math.toDegrees(Math.atan2(Math.max(above, 1.0), hd));
+                pitch = near ? 65f : Math.max(10f, Math.min(65f, pitch));
+            } else if (haveRocket) {
+                double want = Math.max(flyStartY, tgt[1]) + 22.0; // kerakli balandlik
+                pitch = p.getY() < want - 3 ? -40f : (p.getY() > want + 6 ? 12f : -4f);
+                if (speed < 0.5) pitch = 20f;
             } else if (speed < 0.8) {
                 pitch = 25f; // tezlik olish
             } else if (speed > 1.3) {
                 pitch = -12f; // tezlikni balandlikka aylantirish
             } else {
                 pitch = 6f;
+            }
+            if (haveRocket && !landing && fireCool == 0 && speed < 1.1) {
+                useRocket(mc);
+                fireCool = 14;
             }
             p.setYRot(approach(p.getYRot(), yaw, 12f));
             p.setXRot(approach(p.getXRot(), pitch, 8f));
@@ -678,6 +796,7 @@ public class ExampleModClient implements ClientModInitializer {
                 return false;
             }
             // yo'nalishga burilib yugurib, sakraymiz
+            prepRocket(mc);
             p.setYRot(approach(p.getYRot(), yaw, 40f));
             p.setXRot(approach(p.getXRot(), 10f, 15f));
             boolean aligned = Math.abs(Mth.wrapDegrees(yaw - p.getYRot())) < 12f;
@@ -705,6 +824,7 @@ public class ExampleModClient implements ClientModInitializer {
                 flyTick = 0;
             } else if (flyTick > 12) {
                 flyFails++;
+                msg("Elytra: sakrash ishlamadi (" + flyFails + ")");
                 flyPhase = 0;
                 flyCool = 10;
             }
@@ -716,6 +836,7 @@ public class ExampleModClient implements ClientModInitializer {
             mc.options.keyJump.setDown(false);
             if (flyTick > 6) { // uchmadi
                 flyFails++;
+                msg("Elytra: ochilmadi (" + flyFails + ")");
                 flyPhase = 0;
                 flyCool = 20;
             }
