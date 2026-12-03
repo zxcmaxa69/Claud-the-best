@@ -1,6 +1,8 @@
+
 package com.example.client;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.KeyMapping;
@@ -10,13 +12,16 @@ import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.MerchantScreen;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -35,6 +40,10 @@ import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.glfw.GLFW;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -101,16 +110,239 @@ public class ExampleModClient implements ClientModInitializer {
     static boolean spaceFull = false;
     static boolean did = false, passProgress = false;
 
+    // ---------- ELYTRA ----------
+    static boolean elytraOn = false;
+    static String elytraMsg = null;
+    static int flyPhase = 0, flyTick = 0, flyFails = 0, flyCool = 0, flyTakeoffs = 0;
+    static boolean wasGliding = false;
+    static final double FLY_MIN_DIST = 35.0; // shundan yaqin bo'lsa uchmaydi, yurib boradi
+
+    static boolean elytraUsable(ItemStack st) {
+        return !st.isEmpty() && st.getItem() == Items.ELYTRA && st.getMaxDamage() - st.getDamageValue() > 1;
+    }
+
+    static boolean elytraWorn(Minecraft mc) {
+        return elytraUsable(mc.player.getItemBySlot(EquipmentSlot.CHEST));
+    }
+
+    static int findElytraSlot(Minecraft mc) {
+        for (int i = 0; i < 36; i++) {
+            if (elytraUsable(mc.player.getInventory().getItem(i))) return i;
+        }
+        return -1;
+    }
+
+    static boolean hasElytra(Minecraft mc) {
+        return elytraWorn(mc) || findElytraSlot(mc) >= 0;
+    }
+
+    // Elytra inventarda bo'lsa, ko'krak slotiga kiyib oladi (eski zirh inventarga o'tadi)
+    static void wearElytra(Minecraft mc) {
+        if (elytraWorn(mc)) return;
+        int i = findElytraSlot(mc);
+        if (i < 0) return;
+        int cid = mc.player.inventoryMenu.containerId;
+        mc.gameMode.handleInventoryMouseClick(cid, menuSlot(i), 0, ClickType.PICKUP, mc.player);
+        mc.gameMode.handleInventoryMouseClick(cid, 6, 0, ClickType.PICKUP, mc.player);
+        mc.gameMode.handleInventoryMouseClick(cid, menuSlot(i), 0, ClickType.PICKUP, mc.player);
+    }
+
+    static void elytraOff(String why) {
+        elytraOn = false;
+        flyPhase = 0;
+        msg(why);
+    }
+
+    // Yerdan pastga qancha blok bo'sh (maksimum 48)
+    static int groundDist(Minecraft mc) {
+        for (int d = 1; d <= 48; d++) {
+            if (!mc.level.noCollision(mc.player, mc.player.getBoundingBox().move(0, -d, 0))) return d - 1;
+        }
+        return 48;
+    }
+
+    // true qaytarsa, bu tickni elytra boshqardi (yurish kodi o'tkazib yuboriladi)
+    static boolean tickFly(Minecraft mc) {
+        LocalPlayer p = mc.player;
+        double[] tgt = curTarget;
+        double dx = tgt[0] - p.getX();
+        double dz = tgt[2] - p.getZ();
+        double hd = Math.sqrt(dx * dx + dz * dz);
+        float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+
+        if (p.isFallFlying()) {
+            wasGliding = true;
+            flyPhase = 0;
+            stopKeys(mc);
+            Vec3 v = p.getDeltaMovement();
+            double speed = Math.sqrt(v.x * v.x + v.z * v.z);
+            double above = p.getY() - (tgt[1] + 1.0);
+            float pitch;
+            if (hd < arriveDist() + 3.0 || !clear(mc, p.getYRot(), 8.0)) {
+                pitch = 65f; // yaqin yoki to'siq: tez pastga tushib qo'nish
+            } else if (above > 0 && hd < above * 6.0 + 12.0) {
+                // to'g'ri siljib borib vileger joyiga qo'nadigan burchak
+                pitch = (float) Math.toDegrees(Math.atan2(above, hd));
+                pitch = Math.max(8f, Math.min(65f, pitch));
+            } else if (speed < 0.8) {
+                pitch = 25f; // tezlik olish
+            } else if (speed > 1.3) {
+                pitch = -12f; // tezlikni balandlikka aylantirish
+            } else {
+                pitch = 6f;
+            }
+            p.setYRot(approach(p.getYRot(), yaw, 12f));
+            p.setXRot(approach(p.getXRot(), pitch, 8f));
+            return true;
+        }
+
+        if (wasGliding) { // qo'nib bo'ldi
+            wasGliding = false;
+            flyPhase = 0;
+            flyFails = 0;
+            flyCool = 5;
+            
+            flyFails = 0;
+            flyCool = 5;
+        }
+
+        if (flyPhase == 0) {
+            if (flyCool > 0) {
+                flyCool--;
+                return false;
+            }
+            boolean direct = route.size() == 1 && avoidDir == 0;
+            if (!direct || hd < FLY_MIN_DIST || flyFails >= 4 || flyTakeoffs >= 40
+                    || !p.onGround() || p.isInWater() || !elytraWorn(mc) || findLoot(mc) != null) {
+                return false;
+            }
+            // yo'nalishga burilib yugurib, sakraymiz
+            p.setYRot(approach(p.getYRot(), yaw, 40f));
+            p.setXRot(approach(p.getXRot(), 10f, 15f));
+            boolean aligned = Math.abs(Mth.wrapDegrees(yaw - p.getYRot())) < 12f;
+            mc.options.keyUp.setDown(true);
+            mc.options.keySprint.setDown(true);
+            if (aligned) {
+                mc.options.keyJump.setDown(true); // 1-sakrash
+                flyPhase = 1;
+                flyTick = 0;
+                flyTakeoffs++;
+            } else {
+                mc.options.keyJump.setDown(false);
+            }
+            return true;
+        }
+
+        mc.options.keyUp.setDown(true);
+        mc.options.keySprint.setDown(true);
+        p.setYRot(approach(p.getYRot(), yaw, 40f));
+        flyTick++;
+        if (flyPhase == 1) {
+            mc.options.keyJump.setDown(false); // tugmani qo'yib yuboramiz
+            if (!p.onGround() && p.getDeltaMovement().y < 0.0) {
+                flyPhase = 2; // havoda tushayotganda ikkinchi marta bosamiz
+                flyTick = 0;
+            } else if (flyTick > 12) {
+                flyFails++;
+                flyPhase = 0;
+                flyCool = 10;
+            }
+        } else if (flyPhase == 2) {
+            mc.options.keyJump.setDown(true); // 2-sakrash: uchish boshlanadi
+            flyPhase = 3;
+            flyTick = 0;
+        } else {
+            mc.options.keyJump.setDown(false);
+            if (flyTick > 6) { // uchmadi
+                flyFails++;
+                flyPhase = 0;
+                flyCool = 20;
+            }
+        }
+        return true;
+    }
+
     // ---------- keraksiz itemlarni tashlash ----------
     static final boolean DROP_JUNK = true;
-    static final Item[] JUNK_ITEMS = {
+    static final Item[] JUNK_DEFAULT = {
             Items.LEATHER_HELMET, Items.LEATHER_CHESTPLATE, Items.LEATHER_LEGGINGS, Items.LEATHER_BOOTS,
             Items.COBBLESTONE, Items.STONE_AXE, Items.STONE_SWORD, Items.WOODEN_PICKAXE};
+    static final List<Item> JUNK = new ArrayList<>();
+    static String junkStatus = "Item nomini yozing (masalan: snow_block)";
+    static int junkPage = 0;
+
+    static String idOf(Item it) {
+        return BuiltInRegistries.ITEM.getKey(it).toString();
+    }
+
+    static String shortId(Item it) {
+        String id = idOf(it);
+        return id.startsWith("minecraft:") ? id.substring(10) : id;
+    }
+
+    // "snow_block" yoki "minecraft:snow_block" -> Item (topilmasa null)
+    static Item parseItem(String raw) {
+        String n = raw.trim().toLowerCase().replace(' ', '_');
+        if (n.isEmpty()) return null;
+        if (!n.contains(":")) n = "minecraft:" + n;
+        for (Item it : BuiltInRegistries.ITEM) {
+            if (it != Items.AIR && idOf(it).equals(n)) return it;
+        }
+        return null;
+    }
+
+    // Mod o'zi ishlatadigan itemlar axlatga qo'shilmasin
+    static boolean isProtected(Item it) {
+        return in(it, ALL) || it == Items.ENDER_CHEST || idOf(it).endsWith("shulker_box");
+    }
+
+    static Path junkFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("autotrade_junk.txt");
+    }
+
+    static void saveJunk() {
+        try {
+            List<String> lines = new ArrayList<>();
+            for (Item it : JUNK) lines.add(idOf(it));
+            Files.write(junkFile(), lines, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            // saqlab bo'lmadi: ro'yxat xotirada qoladi
+        }
+    }
+
+    static void loadJunk() {
+        JUNK.clear();
+        try {
+            Path f = junkFile();
+            if (Files.exists(f)) {
+                for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
+                    Item it = parseItem(line);
+                    if (it != null && !JUNK.contains(it) && !isProtected(it)) JUNK.add(it);
+                }
+                return;
+            }
+        } catch (IOException e) {
+            JUNK.clear();
+        }
+        for (Item it : JUNK_DEFAULT) JUNK.add(it);
+        saveJunk();
+    }
+
+    static String addJunk(String raw) {
+        Item it = parseItem(raw);
+        if (it == null) return "Topilmadi: " + raw.trim();
+        if (isProtected(it)) return "Bu item mod uchun kerak: " + shortId(it);
+        if (JUNK.contains(it)) return "Allaqachon bor: " + shortId(it);
+        JUNK.add(it);
+        saveJunk();
+        return "Qo'shildi: " + shortId(it);
+    }
+
     static int junkPhase = 0, junkTick = 0, junkCooldown = 0;
     static float junkYaw = 0f;
 
     static boolean isJunk(ItemStack s) {
-        return !s.isEmpty() && in(s.getItem(), JUNK_ITEMS);
+        return !s.isEmpty() && JUNK.contains(s.getItem());
     }
 
     // Asosiy inventar (0..35) ichidan birinchi keraksiz item slotini topadi
@@ -158,8 +390,9 @@ public class ExampleModClient implements ClientModInitializer {
         // THROW, button 1 = butun stakni tashlash
         mc.gameMode.handleInventoryMouseClick(mc.player.inventoryMenu.containerId,
                 menuSlot(slot), 1, ClickType.THROW, mc.player);
-        }
-        // ---------- yordamchi ----------
+    }
+
+    // ---------- yordamchi ----------
     static void msg(String s) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player != null) mc.player.displayClientMessage(Component.literal(s), true); // ortada
@@ -169,6 +402,7 @@ public class ExampleModClient implements ClientModInitializer {
         mc.options.keyUp.setDown(false);
         mc.options.keyJump.setDown(false);
         mc.options.keySprint.setDown(false);
+        
     }
 
     static boolean in(Item it, Item[] arr) {
@@ -369,6 +603,7 @@ public class ExampleModClient implements ClientModInitializer {
                         if (d < bd) {
                             bd = d;
                             best = p;
+    
                         }
                     }
                 }
@@ -376,7 +611,8 @@ public class ExampleModClient implements ClientModInitializer {
         }
         return best;
     }
-        // ---------- boshqaruv ----------
+
+    // ---------- boshqaruv ----------
     static void goToPoint(Minecraft mc, double[] target, int id, int arrive) {
         destId = id;
         arriveState = arrive;
@@ -396,6 +632,9 @@ public class ExampleModClient implements ClientModInitializer {
         if (l != null) route.addAll(l);
         route.add(target);
         routeIdx = 0;
+        flyTakeoffs = 0;
+        flyFails = 0;
+        flyPhase = 0;
     }
 
     static void resumeWalk(Minecraft mc) {
@@ -426,6 +665,10 @@ public class ExampleModClient implements ClientModInitializer {
             msg("Avval menyuda 3 ta vileger koordinatasini kiriting");
             return;
         }
+        if (elytraOn) {
+            if (!hasElytra(mc)) elytraOff("Elytra yo'q ekan, funksiya o'chdi");
+            else wearElytra(mc);
+        }
         ignored.clear();
         shChestTried.clear();
         curLoc = -1;
@@ -437,6 +680,8 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     static void stop(String why) {
+        flyPhase = 0;
+        wasGliding = false;
         junkCooldown = 0;
         running = false;
         state = IDLE;
@@ -559,6 +804,7 @@ public class ExampleModClient implements ClientModInitializer {
                 takenStacks++;
                 takeWait = 2;
                 return -1;
+            
             }
         }
         return takenStacks > 0 ? 1 : 0;
@@ -763,6 +1009,36 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
 
+        if (sst == SS_REOPEN) {
+            t++;
+            if (isContainerScreen(mc)) {
+                sst = SS_TAKE;
+                t = 0;
+                takeWait = 2;
+                return;
+            }
+            if (t > 30) {
+                if (gotBlocks) {
+                    sst = SS_DONE;
+                    t = 0;
+                } else {
+                    shChestTried.add(shChestSlot);
+                    sst = SS_TAKE;
+                    t = 0;
+                }
+            }
+            return;
+        }
+
+        if (sst == SS_DONE) {
+            afterStorage(mc);
+        }
+                                    }
+    
+            t = 0;
+            return;
+        }
+
         // omborni qayta ochamiz, shulkerni joyiga qo'yish uchun
         if (sst == SS_REOPEN) {
             if (isContainerScreen(mc)) {
@@ -871,8 +1147,9 @@ public class ExampleModClient implements ClientModInitializer {
             t++;
             if (t >= 6) afterStorage(mc);
         }
-            }
-                    // ---------- har tickda ----------
+    }
+
+    // ---------- har tickda ----------
     static void tick(Minecraft mc) {
         while (menuKey.consumeClick()) {
             if (mc.screen == null) mc.setScreen(new AutoTradeScreen());
@@ -925,9 +1202,16 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
         if (junkCooldown > 0) junkCooldown--;
-        if (DROP_JUNK && junkCooldown == 0 && findJunkSlot(mc) >= 0) {
+        if (DROP_JUNK && junkCooldown == 0 && !mc.player.isFallFlying() && findJunkSlot(mc) >= 0) {
             beginJunk(mc);
             return;
+        }
+        if (elytraOn) {
+            if (!hasElytra(mc)) {
+                elytraOff("Elytra yo'q ekan, funksiya o'chdi");
+            } else if (tickFly(mc)) {
+                return;
+            }
         }
         ItemEntity loot = findLoot(mc);
         boolean chase = loot != null;
@@ -951,6 +1235,7 @@ public class ExampleModClient implements ClientModInitializer {
         double dz = c[2] - mc.player.getZ();
         double dist = Math.sqrt(dx * dx + dz * dz);
         if (chase) {
+            
             if (dist < 0.7) {
                 stopKeys(mc);
                 lootTicks += 4;
@@ -1026,8 +1311,9 @@ public class ExampleModClient implements ClientModInitializer {
         mc.options.keyUp.setDown(aligned);
         mc.options.keySprint.setDown(true);
         mc.options.keyJump.setDown(mc.player.onGround()); // sakrab yugurish
-            }
-        // ===== VILLAGERNI OCHISH (silliq qarab, qo'l qimirlab) =====
+    }
+
+    // ===== VILLAGERNI OCHISH (silliq qarab, qo'l qimirlab) =====
     static void tickOpen(Minecraft mc) {
         if (mc.screen instanceof MerchantScreen) {
             state = TRADE;
@@ -1150,6 +1436,7 @@ public class ExampleModClient implements ClientModInitializer {
                 ph = 0;
                 return;
             }
+            
             did = false;
             int c = o.getCostA().getCount();
             int r = o.getResult().getCount();
@@ -1217,11 +1504,12 @@ public class ExampleModClient implements ClientModInitializer {
         menuKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
                 "key.autotrade.menu", GLFW.GLFW_KEY_RIGHT_SHIFT, KeyMapping.Category.MISC));
 
+        loadJunk();
         ClientTickEvents.END_CLIENT_TICK.register(mc -> tick(mc));
     }
 
     // ---------- Menyu ----------
-    static int menuTab = 0; // 0 = vileger, 1 = enderchest
+    static int menuTab = 0; // 0 = vileger, 1 = enderchest, 2 = axlatlar, 3 = miner
 
     static String fmt(double v) {
         return String.valueOf(Math.round(v * 10.0) / 10.0);
@@ -1241,6 +1529,9 @@ public class ExampleModClient implements ClientModInitializer {
     static class AutoTradeScreen extends Screen {
         private final EditBox[][] boxes = new EditBox[N][3];
         private final EditBox[] eb = new EditBox[3];
+        private EditBox addBox;
+        private Button statusBtn;
+        static final int JROWS = 5;
 
         AutoTradeScreen() {
             super(Component.literal("AutoTrade"));
@@ -1253,7 +1544,7 @@ public class ExampleModClient implements ClientModInitializer {
                         parseInto(boxes[s][i], STATIONS[s], i);
                     }
                 }
-            } else {
+            } else if (menuTab == 1) {
                 for (int i = 0; i < 3; i++) {
                     parseInto(eb[i], ECH, i);
                 }
@@ -1265,18 +1556,32 @@ public class ExampleModClient implements ClientModInitializer {
             int cx = this.width / 2;
             String[] hints = {"X", "Y", "Z"};
 
-            this.addRenderableWidget(Button.builder(
-                    Component.literal(menuTab == 0 ? "[Vileger]" : "Vileger"), btn -> {
-                        saveBoxes();
-                        menuTab = 0;
-                        this.rebuildWidgets();
-                    }).bounds(cx - 105, 6, 100, 18).build());
-            this.addRenderableWidget(Button.builder(
-                    Component.literal(menuTab == 1 ? "[Enderchest]" : "Enderchest"), btn -> {
-                        saveBoxes();
-                        menuTab = 1;
-                        this.rebuildWidgets();
-                    }).bounds(cx + 5, 6, 100, 18).build());
+            String elLabel = elytraMsg != null ? elytraMsg : (elytraOn ? "Elytra: ON" : "Elytra: OFF");
+            elytraMsg = null;
+            this.addRenderableWidget(Button.builder(Component.literal(elLabel), btn -> {
+                Minecraft m = Minecraft.getInstance();
+                if (elytraOn) {
+                    elytraOn = false;
+                } else if (m.player != null && hasElytra(m)) {
+                    elytraOn = true;
+                } else {
+                    elytraMsg = "Elytra yo'q!";
+                    msg("Elytra yo'q ekan");
+                }
+                this.rebuildWidgets();
+            }).bounds(4, 6, 80, 18).build());
+
+            int tx = Math.max(cx - 152, 88);
+            String[] tabNames = {"Vileger", "Enderchest", "Axlatlar", "Miner"};
+            for (int ti2 = 0; ti2 < 4; ti2++) {
+                final int tabId = ti2;
+                this.addRenderableWidget(Button.builder(
+                        Component.literal(menuTab == tabId ? "[" + tabNames[tabId] + "]" : tabNames[tabId]), btn -> {
+                            saveBoxes();
+                            menuTab = tabId;
+                            this.rebuildWidgets();
+                        }).bounds(tx + tabId * 76, 6, 74, 18).build());
+            }
 
             int by;
             if (menuTab == 0) {
@@ -1302,7 +1607,7 @@ public class ExampleModClient implements ClientModInitializer {
                     }).bounds(cx + 60, y, 50, 20).build());
                 }
                 by = 32 + N * 26 + 4;
-            } else {
+            } else if (menuTab == 1) {
                 int y = 40;
                 for (int i = 0; i < 3; i++) {
                     EditBox b = new EditBox(this.font, cx - 130 + i * 62, y, 58, 20, Component.literal(hints[i]));
@@ -1320,6 +1625,65 @@ public class ExampleModClient implements ClientModInitializer {
                     eb[2].setValue(fmt(mc.player.getZ()));
                 }).bounds(cx + 60, y, 50, 20).build());
                 by = 72;
+            } else if (menuTab == 2) {
+                int pages = Math.max(1, (JUNK.size() + JROWS - 1) / JROWS);
+                if (junkPage >= pages) junkPage = pages - 1;
+                if (junkPage < 0) junkPage = 0;
+                for (int r = 0; r < JROWS; r++) {
+                    int idx = junkPage * JROWS + r;
+                    if (idx >= JUNK.size()) break;
+                    int y = 32 + r * 22;
+                    Button lbl = Button.builder(Component.literal(shortId(JUNK.get(idx))), btn -> { })
+                            .bounds(cx - 130, y, 200, 20).build();
+                    lbl.active = false;
+                    this.addRenderableWidget(lbl);
+                
+                    final int di = idx;
+                    this.addRenderableWidget(Button.builder(Component.literal("X"), btn -> {
+                        if (di < JUNK.size()) {
+                            junkStatus = "O'chirildi: " + shortId(JUNK.get(di));
+                            JUNK.remove(di);
+                            saveJunk();
+                        }
+                        this.rebuildWidgets();
+                    }).bounds(cx + 76, y, 54, 20).build());
+                }
+                int py = 32 + JROWS * 22 + 2;
+                this.addRenderableWidget(Button.builder(Component.literal("<"), btn -> {
+                    if (junkPage > 0) junkPage--;
+                    this.rebuildWidgets();
+                }).bounds(cx - 130, py, 40, 18).build());
+                Button pg = Button.builder(Component.literal((junkPage + 1) + " / " + pages + "  (" + JUNK.size() + ")"), btn -> { })
+                        .bounds(cx - 86, py, 172, 18).build();
+                pg.active = false;
+                this.addRenderableWidget(pg);
+                this.addRenderableWidget(Button.builder(Component.literal(">"), btn -> {
+                    if (junkPage < pages - 1) junkPage++;
+                    this.rebuildWidgets();
+                }).bounds(cx + 90, py, 40, 18).build());
+
+                int ay = py + 24;
+                addBox = new EditBox(this.font, cx - 130, ay, 200, 20, Component.literal("item"));
+                addBox.setHint(Component.literal("item nomi: snow_block"));
+                addBox.setMaxLength(64);
+                this.addRenderableWidget(addBox);
+                this.addRenderableWidget(Button.builder(Component.literal("Qo'shish"), btn -> {
+                    junkStatus = addJunk(addBox.getValue());
+                    junkPage = Math.max(0, (JUNK.size() - 1) / JROWS);
+                    this.rebuildWidgets();
+                }).bounds(cx + 76, ay, 54, 20).build());
+
+                statusBtn = Button.builder(Component.literal(junkStatus), btn -> { })
+                        .bounds(cx - 130, ay + 24, 260, 18).build();
+                statusBtn.active = false;
+                this.addRenderableWidget(statusBtn);
+                by = ay + 48;
+            } else {
+                Button mn = Button.builder(Component.literal("Miner: tez orada..."), btn -> { })
+                        .bounds(cx - 130, 40, 260, 20).build();
+                mn.active = false;
+                this.addRenderableWidget(mn);
+                by = 72;
             }
 
             this.addRenderableWidget(Button.builder(Component.literal("START"), btn -> {
@@ -1334,5 +1698,4 @@ public class ExampleModClient implements ClientModInitializer {
             }).bounds(cx + 5, by, 55, 20).build());
         }
     }
-                }
-            
+}
