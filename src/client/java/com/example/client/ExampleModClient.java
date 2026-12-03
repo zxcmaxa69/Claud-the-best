@@ -109,6 +109,471 @@ public class ExampleModClient implements ClientModInitializer {
     static boolean spaceFull = false;
     static boolean did = false, passProgress = false;
 
+    // ---------- MINER ----------
+    static final int ST_MINER = 7;
+    static final int SM_BLOCKS = 0, SM_PICK = 1, SM_DEPOSIT = 2;
+    static final int MS_PICK = 0, MS_WARP_WAIT = 1, MS_CHECK = 2, MS_MINE = 3,
+            MS_TEAM_CMD = 4, MS_TEAM_DEP = 5, MS_SPAWN_WAIT = 6;
+    static final int WARP_WAIT = 140;   // 7 soniya (warp)
+    static final int SPAWN_WAIT = 100;  // 5 soniya (/spawn)
+    static final int KEEP_STACKS = 2;   // enderchestga qo'yganda inventarda qoladigan block stak soni
+    static final Item[] PICKS = {Items.NETHERITE_PICKAXE, Items.DIAMOND_PICKAXE, Items.IRON_PICKAXE};
+    static final String[] MINER_CMDS = {"/warp vip", "/warp pro", "/warp mvp", "/warp elite", "/warp immortal"};
+    static final boolean[] MINER_ON = {true, true, true, true, true}; // har bir komandani yoqish/o'chirish
+    static boolean minerWithPeople = false; // "Odam bilan": warpda odam bo'lsa keyingisiga o'tadi
+    static boolean minerAuto = true;        // block tugasa o'zi mine'ga boradi
+    static int smode = SM_BLOCKS, mst = 0, mtick = 0, warpIdx = 0, depKeep = 0, depMenuId = -1, depMoved = 0;
+    static int mineTicks = 0, noTargetTicks = 0, fullCooldown = 0, junkMineTick = 0, mineLootTicks = 0;
+    static boolean mineDone = false;
+    static BlockPos mineTarget = null;
+    static Set<Long> mineBad = new HashSet<>();
+    static Map<Integer, Integer> depClicks = new HashMap<>();
+
+    static String cleanCmd(String c) {
+        String r = c == null ? "" : c.trim();
+        while (r.startsWith("/")) r = r.substring(1);
+        return r.trim();
+    }
+
+    static Path minerFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("autotrade_miner.txt");
+    }
+
+    static void saveMiner() {
+        try {
+            List<String> l = new ArrayList<>();
+            for (String c : MINER_CMDS) l.add(c);
+            StringBuilder on = new StringBuilder("on=");
+            for (boolean b : MINER_ON) on.append(b ? "1" : "0");
+            l.add(on.toString());
+            l.add("odam=" + (minerWithPeople ? "1" : "0"));
+            l.add("auto=" + (minerAuto ? "1" : "0"));
+            Files.write(minerFile(), l, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            // saqlab bo'lmadi: xotirada qoladi
+        }
+    }
+
+    static void loadMiner() {
+        try {
+            Path f = minerFile();
+            if (!Files.exists(f)) return;
+            int ci = 0;
+            for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
+                if (line.startsWith("on=")) {
+                    String v = line.substring(3);
+                    for (int i = 0; i < MINER_ON.length && i < v.length(); i++) MINER_ON[i] = v.charAt(i) == '1';
+                } else if (line.startsWith("odam=")) minerWithPeople = line.endsWith("1");
+                else if (line.startsWith("auto=")) minerAuto = line.endsWith("1");
+                else if (ci < MINER_CMDS.length) MINER_CMDS[ci++] = line;
+            }
+        } catch (IOException e) {
+            // standart qiymatlar qoladi
+        }
+    }
+
+    static int findPickSlot(Minecraft mc) {
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = mc.player.getInventory().getItem(i);
+            if (!st.isEmpty() && in(st.getItem(), PICKS)) return i;
+        }
+        return -1;
+    }
+
+    // Inventarda bo'sh slot ham, to'lmagan block staki ham qolmagan bo'lsa true
+    static boolean invFull(Minecraft mc) {
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = mc.player.getInventory().getItem(i);
+            if (st.isEmpty()) return false;
+            if (in(st.getItem(), BLOCKS) && st.getCount() < st.getMaxStackSize()) return false;
+        }
+        return true;
+    }
+
+    static boolean playersNear(Minecraft mc) {
+        for (net.minecraft.world.entity.player.Player pl : mc.level.players()) {
+            if (pl == mc.player) continue;
+            if (pl.distanceToSqr(mc.player) < 48.0 * 48.0) return true;
+        }
+        return false;
+    }
+
+    static boolean isMineBlock(Minecraft mc, BlockPos p) {
+        var bs = mc.level.getBlockState(p);
+        return bs.is(Blocks.DIAMOND_BLOCK) || bs.is(Blocks.EMERALD_BLOCK)
+                || bs.is(Blocks.GOLD_BLOCK) || bs.is(Blocks.IRON_BLOCK);
+    }
+
+    static BlockPos findMineTarget(Minecraft mc, int r) {
+        BlockPos base = mc.player.blockPosition();
+        BlockPos best = null;
+        double bd = 1e18;
+        for (int x = -r; x <= r; x++) {
+            for (int y = -6; y <= 6; y++) {
+                for (int z = -r; z <= r; z++) {
+                    BlockPos p = base.offset(x, y, z);
+                    if (mineBad.contains(p.asLong()) || !isMineBlock(mc, p)) continue;
+                    double d = p.distSqr(base);
+                    if (d < bd) {
+                        bd = d;
+                        best = p;
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    static void storageFail(Minecraft mc, String why) {
+        if (smode == SM_BLOCKS && minerAuto && count(mc, BLOCKS) == 0) {
+            beginMiner(mc);
+        } else if (smode == SM_PICK) {
+            stop("Kirka ham, shulker ham yo'q: hammasi ochildi");
+        } else if (smode == SM_DEPOSIT) {
+            stop("Joy yo'q: enderchest va shulkerlar to'la");
+        } else if (smode == SM_BLOCKS) {
+            stop("Block ham, shulker ham yo'q: hammasi ochildi");
+        } else {
+            stop(why);
+        }
+    }
+
+    static void beginMiner(Minecraft mc) {
+        if (isContainerScreen(mc)) mc.player.closeContainer();
+        stopKeys(mc);
+        msg("Blok qolmadi: Auto mine");
+        smode = SM_BLOCKS;
+        state = ST_MINER;
+        mst = MS_PICK;
+        mtick = 0;
+        mineTarget = null;
+        mineDone = false;
+        mineBad.clear();
+    }
+
+    static void startMinerOnly() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null) return;
+        ignored.clear();
+        shChestTried.clear();
+        curLoc = -1;
+        running = true;
+        msg("Miner: YONDI");
+        beginMiner(mc);
+    }
+
+    // idx dan boshlab birinchi yoqilgan va bo'sh bo'lmagan komanda (yo'q bo'lsa -1)
+    static int nextWarp(int idx) {
+        for (int i = Math.max(0, idx); i < MINER_CMDS.length; i++) {
+            if (MINER_ON[i] && !cleanCmd(MINER_CMDS[i]).isEmpty()) return i;
+        }
+        return -1;
+    }
+
+    static void beginWarp(Minecraft mc, int from) {
+        int idx = nextWarp(from);
+        if (idx < 0) {
+            stop("yoqilgan warp komandasi qolmadi");
+            return;
+        }
+        warpIdx = idx;
+        state = ST_MINER;
+        mst = MS_WARP_WAIT;
+        mtick = 0;
+        String cmd = cleanCmd(MINER_CMDS[idx]);
+        msg("/" + cmd + " (7 soniya kutiladi)");
+        mc.getConnection().sendCommand(cmd);
+    }
+
+    static void spawnTrip(Minecraft mc) {
+        stopKeys(mc);
+        mst = MS_SPAWN_WAIT;
+        mtick = 0;
+        msg("/spawn (5 soniya kutiladi)");
+        mc.getConnection().sendCommand("spawn");
+    }
+
+    static int takePick(Minecraft mc) {
+        if (!isContainerScreen(mc)) return 0;
+        AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
+        int cs = menu.slots.size() - 36;
+        if (cs <= 0) return 0;
+        if (takeWait > 0) {
+            takeWait--;
+            return -1;
+        }
+        if (takenStacks < 1) {
+            for (int i = 0; i < cs; i++) {
+                ItemStack st = menu.getSlot(i).getItem();
+                if (!st.isEmpty() && in(st.getItem(), PICKS) && room(mc, st) > 0) {
+                    mc.gameMode.handleInventoryMouseClick(menu.containerId, i, 0, ClickType.QUICK_MOVE, mc.player);
+                    takenStacks++;
+                    takeWait = 2;
+                    return -1;
+                }
+            }
+        }
+        return takenStacks > 0 ? 1 : 0;
+    }
+
+    // Inventardagi blocklarni ochiq omborga solish (depKeep stak inventarda qoladi).
+    // -1: davom, 0: hammasini sig'dira olmadi, 1: hammasi joylandi
+    static int depositBlocks(Minecraft mc) {
+        if (!isContainerScreen(mc)) return 0;
+        AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
+        int cs = menu.slots.size() - 36;
+        if (cs <= 0) return 0;
+        if (menu.containerId != depMenuId) {
+            depMenuId = menu.containerId;
+            depClicks.clear();
+        }
+        if (takeWait > 0) {
+            takeWait--;
+            return -1;
+        }
+        int total = menu.slots.size();
+        int keep = depKeep;
+        boolean left = false;
+        for (int i = cs; i < total; i++) {
+            ItemStack st = menu.getSlot(i).getItem();
+            if (st.isEmpty() || !in(st.getItem(), BLOCKS)) continue;
+            if (keep > 0) {
+                keep--;
+                continue;
+            }
+            int c = depClicks.getOrDefault(i, 0);
+            if (c >= 2) {
+                left = true;
+                continue;
+            }
+            depClicks.put(i, c + 1);
+            depMoved++;
+            mc.gameMode.handleInventoryMouseClick(menu.containerId, i, 0, ClickType.QUICK_MOVE, mc.player);
+            takeWait = 3;
+            return -1;
+        }
+        return left ? 0 : 1;
+    }
+
+    static int work(Minecraft mc) {
+        if (smode == SM_DEPOSIT) return depositBlocks(mc);
+        if (smode == SM_PICK) return takePick(mc);
+        return takeBlocks(mc);
+    }
+
+    static void tickMiner(Minecraft mc) {
+        mtick++;
+        if (mst == MS_PICK) {
+            if (findPickSlot(mc) >= 0) {
+                beginWarp(mc, 0);
+                return;
+            }
+            smode = SM_PICK;
+            beginStorage(mc, "Kirka qidirilmoqda: /team echest");
+            return;
+        }
+        if (mst == MS_WARP_WAIT) {
+            stopKeys(mc);
+            if (mtick >= WARP_WAIT) mst = MS_CHECK;
+            return;
+        }
+        if (mst == MS_CHECK) {
+            if (minerWithPeople && playersNear(mc)) {
+                int nx = nextWarp(warpIdx + 1);
+                if (nx < 0) {
+                    stop("hamma warpda odam bor");
+                } else {
+                    msg("Odam bor, keyingi warp");
+                    beginWarp(mc, nx);
+                }
+                return;
+            }
+            msg("Auto mine yoqildi");
+            mst = MS_MINE;
+            mtick = 0;
+            mineTarget = null;
+            mineDone = false;
+            noTargetTicks = 0;
+            fullCooldown = 0;
+            mineLootTicks = 0;
+            mineBad.clear();
+            ignored.clear();
+            return;
+        }
+        if (mst == MS_MINE) {
+            tickMine(mc);
+            return;
+        }
+        if (mst == MS_TEAM_CMD) {
+            if (mtick == 1) {
+                depMoved = 0;
+                mc.getConnection().sendCommand("team echest");
+                return;
+            }
+            if (isContainerScreen(mc)) {
+                mst = MS_TEAM_DEP;
+                mtick = 0;
+                takeWait = 3;
+                depKeep = 0;
+                return;
+            }
+            if (mtick > 100) spawnTrip(mc); // team echest ochilmadi: enderchest yo'liga o'tamiz
+            return;
+        }
+        if (mst == MS_TEAM_DEP) {
+            int r = depositBlocks(mc);
+            if (r == -1) return;
+            mc.player.closeContainer();
+            if (r == 1 && depMoved == 0) {
+                // joylaydigan block yo'q (inventar boshqa narsaga to'lgan)
+                fullCooldown = 300;
+                mst = MS_MINE;
+                mtick = 0;
+            } else if (r == 1 && !mineDone) {
+                mst = MS_MINE; // hammasi joylandi: mine davom etadi
+                mtick = 0;
+                mineTarget = null;
+            } else {
+                spawnTrip(mc); // team echest to'ldi yoki mine tugadi
+            }
+            return;
+        }
+        if (mst == MS_SPAWN_WAIT) {
+            stopKeys(mc);
+            if (mtick >= SPAWN_WAIT) {
+                smode = SM_DEPOSIT;
+                depKeep = KEEP_STACKS;
+                curLoc = -1;
+                gotoEnderchest(mc);
+            }
+        }
+    }
+
+    // Odamga o'xshab silliq qarash: uzoq burchakda tez, yaqinlashganda sekinlashadi
+    static boolean lookSmooth(Minecraft mc, double x, double y, double z) {
+        Vec3 eye = mc.player.getEyePosition();
+        double dx = x - eye.x;
+        double dy = y - eye.y;
+        double dz = z - eye.z;
+        double hd = Math.sqrt(dx * dx + dz * dz);
+        float ty = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        float tp = (float) (-Math.toDegrees(Math.atan2(dy, hd)));
+        float dyaw = Mth.wrapDegrees(ty - mc.player.getYRot());
+        float dp = tp - mc.player.getXRot();
+        float sy = Math.max(1.0f, Math.min(16f, Math.abs(dyaw) * 0.3f));
+        float sp = Math.max(1.0f, Math.min(10f, Math.abs(dp) * 0.3f));
+        mc.player.setYRot(mc.player.getYRot() + Math.signum(dyaw) * Math.min(Math.abs(dyaw), sy));
+        mc.player.setXRot(mc.player.getXRot() + Math.signum(dp) * Math.min(Math.abs(dp), sp));
+        return Math.abs(dyaw) < 2.5f && Math.abs(dp) < 2.5f;
+    }
+
+    static void tickMine(Minecraft mc) {
+        if (mc.screen != null) return;
+        int pk = findPickSlot(mc);
+        if (pk < 0) {
+            stop("kirka yo'q");
+            return;
+        }
+        if (!in(mc.player.getMainHandItem().getItem(), PICKS)) {
+            int sel = mc.player.getInventory().getSelectedSlot();
+            if (pk < 9) mc.player.getInventory().setSelectedSlot(pk);
+            else swapInv(mc, pk, sel);
+            return;
+        }
+        if (fullCooldown > 0) fullCooldown--;
+        boolean full = invFull(mc);
+        if ((full || mineDone) && fullCooldown == 0) {
+            stopKeys(mc);
+            mst = MS_TEAM_CMD;
+            mtick = 0;
+            return;
+        }
+        if (full) { // block joylanmagan, inventarni axlatdan tozalaymiz
+            junkMineTick++;
+            if (junkMineTick >= 20) {
+                junkMineTick = 0;
+                int js = findJunkSlot(mc);
+                if (js >= 0) {
+                    mc.gameMode.handleInventoryMouseClick(mc.player.inventoryMenu.containerId,
+                            menuSlot(js), 1, ClickType.THROW, mc.player);
+                }
+            }
+        }
+        ItemEntity loot = findLoot(mc);
+        if (loot != null) { // yerga tushgan blocklarni yig'ib olamiz
+            mineLootTicks++;
+            if (mineLootTicks > 160) {
+                ignored.add(loot.getId());
+                mineLootTicks = 0;
+                return;
+            }
+            double ldx = loot.getX() - mc.player.getX();
+            double ldz = loot.getZ() - mc.player.getZ();
+            if (Math.sqrt(ldx * ldx + ldz * ldz) < 0.7) {
+                stopKeys(mc);
+                mineLootTicks += 4;
+                return;
+            }
+            lookSmooth(mc, loot.getX(), mc.player.getEyeY(), loot.getZ());
+            mc.options.keyUp.setDown(true);
+            mc.options.keySprint.setDown(false);
+            mc.options.keyJump.setDown(mc.player.horizontalCollision && mc.player.onGround());
+            return;
+        }
+        mineLootTicks = 0;
+        if (mineTarget != null && (mineBad.contains(mineTarget.asLong()) || !isMineBlock(mc, mineTarget))) {
+            mineTarget = null;
+        }
+        if (mineTarget == null) {
+            stopKeys(mc);
+            mineTarget = findMineTarget(mc, noTargetTicks > 60 ? 24 : 10);
+            mineTicks = 0;
+            if (mineTarget == null) {
+                noTargetTicks++;
+                mc.player.setYRot(mc.player.getYRot() + 6f); // atrofga qarab qidiramiz
+                if (noTargetTicks > 200) {
+                    msg("Mine'da blok qolmadi");
+                    mineDone = true;
+                    noTargetTicks = 0;
+                }
+                return;
+            }
+            noTargetTicks = 0;
+        }
+        mineTicks++;
+        if (mineTicks > 600) {
+            mineBad.add(mineTarget.asLong());
+            mineTarget = null;
+            return;
+        }
+        boolean aimed = lookSmooth(mc, mineTarget.getX() + 0.5, mineTarget.getY() + 0.5,
+                mineTarget.getZ() + 0.5);
+        if (!aimed) {
+            mc.options.keyUp.setDown(false);
+            return;
+        }
+        if (mc.hitResult instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) {
+            BlockPos hp = bhr.getBlockPos();
+            if (!hp.equals(mineTarget)) { // yo'lda to'siq blok bor
+                var hs = mc.level.getBlockState(hp);
+                if (hs.getDestroySpeed(mc.level, hp) < 0 || !hs.getFluidState().isEmpty()) {
+                    mineBad.add(mineTarget.asLong());
+                    mineTarget = null;
+                    return;
+                }
+            }
+            mc.options.keyUp.setDown(false);
+            mc.options.keyJump.setDown(false);
+            if (mc.gameMode.continueDestroyBlock(hp, bhr.getDirection())) {
+                mc.player.swing(InteractionHand.MAIN_HAND);
+            }
+        } else { // uzoq: yaqinlashamiz
+            mc.options.keyUp.setDown(true);
+            mc.options.keySprint.setDown(false);
+            mc.options.keyJump.setDown(mc.player.horizontalCollision && mc.player.onGround());
+        }
+    }
+
     // ---------- ELYTRA ----------
     static boolean elytraOn = false;
     static String elytraMsg = null;
@@ -666,6 +1131,7 @@ public class ExampleModClient implements ClientModInitializer {
         ignored.clear();
         shChestTried.clear();
         curLoc = -1;
+        smode = SM_BLOCKS;
         running = true;
         msg("AutoTrade: YONDI");
         int first = pickNext(mc, -1);
@@ -674,6 +1140,8 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     static void stop(String why) {
+        smode = SM_BLOCKS;
+        mineTarget = null;
         flyPhase = 0;
         wasGliding = false;
         junkCooldown = 0;
@@ -713,19 +1181,41 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     static void beginStorage(Minecraft mc) {
+        smode = SM_BLOCKS;
+        beginStorage(mc, "Block qolmadi: /team echest");
+    }
+
+    static void beginStorage(Minecraft mc, String text) {
         state = STORAGE;
         sst = SS_CMD;
         src = 0;
         t = 0;
         takenStacks = 0;
         shChestTried.clear();
-        msg("Block qolmadi: /team echest");
+        msg(text);
     }
 
     static void afterStorage(Minecraft mc) {
+        if (smode == SM_PICK) {
+            if (findPickSlot(mc) >= 0) {
+                smode = SM_BLOCKS;
+                beginWarp(mc, 0);
+            } else {
+                stop("Kirka ham, shulker ham yo'q: hammasi ochildi");
+            }
+            return;
+        }
+        if (smode == SM_DEPOSIT) {
+            smode = SM_BLOCKS;
+            int f = pickNext(mc, -1);
+            if (f >= 0) goTo(mc, f);
+            else noWork(mc);
+            return;
+        }
         int first = pickNext(mc, -1);
         if (first < 0) {
-            stop("blok topilmadi yoki joy yo'q");
+            if (count(mc, BLOCKS) == 0) storageFail(mc, "blok topilmadi");
+            else stop("blok topilmadi yoki joy yo'q");
             return;
         }
         goTo(mc, first);
@@ -734,7 +1224,7 @@ public class ExampleModClient implements ClientModInitializer {
     static void gotoEnderchest(Minecraft mc) {
         if (isContainerScreen(mc)) mc.player.closeContainer();
         if (!echSet()) {
-            stop("blok yo'q, enderchest koordinatasi kiritilmagan");
+            storageFail(mc, "blok yo'q, enderchest koordinatasi kiritilmagan");
             return;
         }
         src = 1;
@@ -872,11 +1362,11 @@ public class ExampleModClient implements ClientModInitializer {
                 t++;
                 if (t > 30) {
                     if (src == 0) gotoEnderchest(mc);
-                    else stop("blok topilmadi");
+                    else storageFail(mc, "blok topilmadi");
                 }
                 return;
             }
-            int r = takeBlocks(mc);
+            int r = work(mc);
             if (r == -1) return;
             AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
             int cs = menu.slots.size() - 36;
@@ -891,10 +1381,10 @@ public class ExampleModClient implements ClientModInitializer {
                 mc.player.closeContainer();
                 t = 0;
                 if (src == 0) gotoEnderchest(mc);
-                else stop("blok ham, shulker ham topilmadi");
+                else storageFail(mc, "blok ham, shulker ham topilmadi");
                 return;
             }
-            if (room(mc, menu.getSlot(k).getItem()) <= 0) {
+            if (smode != SM_DEPOSIT && room(mc, menu.getSlot(k).getItem()) <= 0) {
                 mc.player.closeContainer();
                 stop("inventarda joy yo'q");
                 return;
@@ -904,7 +1394,19 @@ public class ExampleModClient implements ClientModInitializer {
             for (int i = 0; i < 36; i++) {
                 if (isShulker(mc.player.getInventory().getItem(i))) shPre.add(i);
             }
-            mc.gameMode.handleInventoryMouseClick(menu.containerId, k, 0, ClickType.QUICK_MOVE, mc.player);
+            if (smode == SM_DEPOSIT) {
+                // inventar to'la bo'lishi mumkin: shulkerni hotbar slotiga almashtiramiz
+                int hb = 0;
+                for (int i = 0; i < 9; i++) {
+                    if (!isShulker(mc.player.getInventory().getItem(i))) {
+                        hb = i;
+                        break;
+                    }
+                }
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, k, hb, ClickType.SWAP, mc.player);
+            } else {
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, k, 0, ClickType.QUICK_MOVE, mc.player);
+            }
             sst = SS_FIND_SH;
             t = 0;
             return;
@@ -978,7 +1480,7 @@ public class ExampleModClient implements ClientModInitializer {
         }
 
         if (sst == SS_SH_TAKE) {
-            int r = takeBlocks(mc);
+            int r = work(mc);
             if (r == -1) return;
             mc.player.closeContainer();
             gotBlocks = r == 1;
@@ -1036,6 +1538,25 @@ public class ExampleModClient implements ClientModInitializer {
             AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
             int cs = menu.slots.size() - 36;
             ItemStack carried = menu.getCarried();
+
+            if (smode == SM_DEPOSIT) {
+                if (shInv >= 0 && shInv < 9 && isShulker(mc.player.getInventory().getItem(shInv))
+                        && shChestSlot >= 0 && shChestSlot < cs) {
+                    mc.gameMode.handleInventoryMouseClick(menu.containerId, shChestSlot, shInv, ClickType.SWAP, mc.player);
+                }
+                shChestTried.add(shChestSlot);
+                if (gotBlocks) {
+                    mc.player.closeContainer();
+                    sst = SS_DONE;
+                    t = 0;
+                } else {
+                    sst = SS_TAKE;
+                    t = 0;
+                    takenStacks = 0;
+                    takeWait = 3;
+                }
+                return;
+            }
 
             if (putState == 0) {
                 int ms = -1;
@@ -1135,6 +1656,8 @@ public class ExampleModClient implements ClientModInitializer {
             tickStorage(mc);
         } else if (state == ST_JUNK) {
             tickJunk(mc);
+        } else if (state == ST_MINER) {
+            tickMiner(mc);
         }
     }
 
@@ -1309,8 +1832,8 @@ public class ExampleModClient implements ClientModInitializer {
             if (t > 80) stop("villager topilmadi");
             return;
         }
-        boolean aimed = lookAtPoint(mc, v.getX(), v.getY() + v.getBbHeight() * 0.6, v.getZ(), 4.0f);
-        if (aimed && t % 8 == 0) {
+        boolean aimed = lookAtPoint(mc, v.getX(), v.getY() + v.getBbHeight() * 0.6, v.getZ(), 9.0f);
+        if (aimed && t % 5 == 0) {
             mc.gameMode.interact(mc.player, v, InteractionHand.MAIN_HAND);
             mc.player.swing(InteractionHand.MAIN_HAND);
         }
@@ -1466,6 +1989,7 @@ public class ExampleModClient implements ClientModInitializer {
                 "key.autotrade.menu", GLFW.GLFW_KEY_RIGHT_SHIFT, KeyMapping.Category.MISC));
 
         loadJunk();
+        loadMiner();
         ClientTickEvents.END_CLIENT_TICK.register(mc -> tick(mc));
     }
 
@@ -1490,6 +2014,7 @@ public class ExampleModClient implements ClientModInitializer {
     static class AutoTradeScreen extends Screen {
         private final EditBox[][] boxes = new EditBox[N][3];
         private final EditBox[] eb = new EditBox[3];
+        private final EditBox[] cmdBox = new EditBox[5];
         private EditBox addBox;
         private Button statusBtn;
         static final int JROWS = 5;
@@ -1509,6 +2034,11 @@ public class ExampleModClient implements ClientModInitializer {
                 for (int i = 0; i < 3; i++) {
                     parseInto(eb[i], ECH, i);
                 }
+            } else if (menuTab == 3) {
+                for (int i = 0; i < 5; i++) {
+                    if (cmdBox[i] != null) MINER_CMDS[i] = cmdBox[i].getValue().trim();
+                }
+                saveMiner();
             }
         }
 
@@ -1639,11 +2169,43 @@ public class ExampleModClient implements ClientModInitializer {
                 this.addRenderableWidget(statusBtn);
                 by = ay + 48;
             } else {
-                Button mn = Button.builder(Component.literal("Miner: tez orada..."), btn -> { })
-                        .bounds(cx - 130, 40, 260, 20).build();
-                mn.active = false;
-                this.addRenderableWidget(mn);
-                by = 72;
+                for (int i = 0; i < 5; i++) {
+                    EditBox cb = new EditBox(this.font, cx - 130, 32 + i * 24, 200, 20, Component.literal("cmd" + (i + 1)));
+                    cb.setHint(Component.literal((i + 1) + "-komanda: /warp ..."));
+                    cb.setMaxLength(60);
+                    cb.setValue(MINER_CMDS[i]);
+                    cmdBox[i] = cb;
+                    this.addRenderableWidget(cb);
+                    final int ci = i;
+                    this.addRenderableWidget(Button.builder(
+                            Component.literal(MINER_ON[i] ? "ON" : "OFF"), btn -> {
+                                saveBoxes();
+                                MINER_ON[ci] = !MINER_ON[ci];
+                                saveMiner();
+                                this.rebuildWidgets();
+                            }).bounds(cx + 74, 32 + i * 24, 56, 20).build());
+                }
+                int ty = 32 + 5 * 24 + 2;
+                this.addRenderableWidget(Button.builder(
+                        Component.literal("Odam bilan: " + (minerWithPeople ? "ON" : "OFF")), btn -> {
+                            saveBoxes();
+                            minerWithPeople = !minerWithPeople;
+                            saveMiner();
+                            this.rebuildWidgets();
+                        }).bounds(cx - 130, ty, 128, 20).build());
+                this.addRenderableWidget(Button.builder(
+                        Component.literal("Auto mine: " + (minerAuto ? "ON" : "OFF")), btn -> {
+                            saveBoxes();
+                            minerAuto = !minerAuto;
+                            saveMiner();
+                            this.rebuildWidgets();
+                        }).bounds(cx + 2, ty, 128, 20).build());
+                this.addRenderableWidget(Button.builder(Component.literal("Faqat mine (sinash)"), btn -> {
+                    saveBoxes();
+                    Minecraft.getInstance().setScreen(null);
+                    startMinerOnly();
+                }).bounds(cx - 130, ty + 24, 260, 20).build());
+                by = ty + 50;
             }
 
             this.addRenderableWidget(Button.builder(Component.literal("START"), btn -> {
