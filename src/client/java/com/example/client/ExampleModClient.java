@@ -534,50 +534,57 @@ public class ExampleModClient implements ClientModInitializer {
             }
         }
 
-        // maqsad: yerga tushgan block yoki qazish kerak bo'lgan block
+        // yerdagi block (unga qaramaymiz, faqat yon tomondan yurib olamiz)
         ItemEntity loot = findLoot(mc);
-        boolean isLoot = loot != null;
-        double gx;
-        double gy;
-        double gz;
-        if (isLoot) {
+        if (loot != null) {
             mineLootTicks++;
             if (mineLootTicks > 160) {
                 ignored.add(loot.getId());
                 mineLootTicks = 0;
-                return;
+                loot = null;
             }
-            gx = loot.getX();
-            gy = p.getEyeY();
-            gz = loot.getZ();
         } else {
             mineLootTicks = 0;
-            if (mineTarget != null && (mineBad.contains(mineTarget.asLong()) || !isMineBlock(mc, mineTarget))) {
-                mineTarget = null;
-            }
-            if (mineTarget == null) {
-                mineTarget = findMineTarget(mc, noTargetTicks > 60 ? 24 : 10);
-                mineTicks = 0;
-                mineStuck = 0;
-                if (mineTarget == null) {
-                    noTargetTicks++;
-                    stopKeys(mc);
-                    p.setYRot(p.getYRot() + 6f); // atrofga qarab qidiramiz
-                    if (noTargetTicks > 200) {
-                        msg("Mine'da blok qolmadi");
-                        mineDone = true;
-                        noTargetTicks = 0;
-                    }
-                    return;
-                }
+        }
+
+        // keyingi qazish kerak bo'lgan block
+        if (mineTarget != null && (mineBad.contains(mineTarget.asLong()) || !isMineBlock(mc, mineTarget))) {
+            mineTarget = null;
+        }
+        if (mineTarget == null) {
+            mineTarget = findMineTarget(mc, noTargetTicks > 60 ? 24 : 10);
+            mineTicks = 0;
+            mineStuck = 0;
+        }
+        boolean lootOnly = mineTarget == null && loot != null; // qazish kerak block yo'q, faqat yerdagisi qoldi
+        if (mineTarget == null && loot == null) {
+            noTargetTicks++;
+            stopKeys(mc);
+            p.setYRot(p.getYRot() + 6f); // atrofga qarab qidiramiz
+            if (noTargetTicks > 200) {
+                msg("Mine'da blok qolmadi");
+                mineDone = true;
                 noTargetTicks = 0;
             }
+            return;
+        }
+        if (mineTarget != null) {
+            noTargetTicks = 0;
             mineTicks++;
             if (mineTicks > 900) {
                 mineBad.add(mineTarget.asLong());
                 mineTarget = null;
                 return;
             }
+        }
+        double gx;
+        double gy;
+        double gz;
+        if (lootOnly) {
+            gx = loot.getX();
+            gy = p.getEyeY();
+            gz = loot.getZ();
+        } else {
             gx = mineTarget.getX() + 0.5;
             gy = mineTarget.getY() + 0.5;
             gz = mineTarget.getZ() + 0.5;
@@ -589,6 +596,9 @@ public class ExampleModClient implements ClientModInitializer {
         double d3 = Math.sqrt(dh * dh + (gy - eye.y) * (gy - eye.y));
         boolean forward = true;
         boolean breaking = false;
+        mc.options.keyLeft.setDown(false);
+        mc.options.keyRight.setDown(false);
+        mc.options.keyDown.setDown(false);
 
         if (p.horizontalCollision) mineStuck++;
         else if (mineStuck > 0) mineStuck--;
@@ -596,11 +606,11 @@ public class ExampleModClient implements ClientModInitializer {
         // nishon ostidagi blokni qazish (maqsad yoki yo'ldagi to'siq)
         if (mc.hitResult instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) {
             BlockPos hp = bhr.getBlockPos();
-            boolean isTarget = !isLoot && hp.equals(mineTarget);
+            boolean isTarget = !lootOnly && hp.equals(mineTarget);
             var hs = mc.level.getBlockState(hp);
             boolean unbreakable = hs.getDestroySpeed(mc.level, hp) < 0 || !hs.getFluidState().isEmpty();
             if (!isTarget && unbreakable) {
-                if (!isLoot) {
+                if (!lootOnly) {
                     mineBad.add(mineTarget.asLong());
                     mineTarget = null;
                     return;
@@ -614,8 +624,10 @@ public class ExampleModClient implements ClientModInitializer {
             }
         }
 
+        boolean blind = loot != null && !lootOnly;
+
         // yo'lda tiqilib qolsak, oldimizdagi blokni sindiramiz
-        if (mineStuck > 10 && !breaking && !needStepUp(mc)) {
+        if (!blind && mineStuck > 10 && !breaking && !needStepUp(mc)) {
             BlockPos ob = obstacleAhead(mc);
             if (ob != null) {
                 boolean ok = lookSmooth(mc, ob.getX() + 0.5, ob.getY() + 0.5, ob.getZ() + 0.5);
@@ -629,7 +641,7 @@ public class ExampleModClient implements ClientModInitializer {
                 mc.options.keyJump.setDown(false);
                 return;
             } else if (mineStuck > 40) { // baribir o'tolmadik: boshqa maqsad
-                if (isLoot) ignored.add(loot.getId());
+                if (lootOnly) ignored.add(loot.getId());
                 else {
                     mineBad.add(mineTarget.asLong());
                     mineTarget = null;
@@ -639,12 +651,34 @@ public class ExampleModClient implements ClientModInitializer {
             }
         }
 
+        // yerdagi blokka qaramasdan, yon/old/orqa tugmalar bilan yurib olamiz
+        if (blind) {
+            double ldx = loot.getX() - p.getX();
+            double ldz = loot.getZ() - p.getZ();
+            if (Math.sqrt(ldx * ldx + ldz * ldz) > 0.6) {
+                float rel = Mth.wrapDegrees((float) (Math.toDegrees(Math.atan2(ldz, ldx)) - 90.0) - p.getYRot());
+                boolean fw = Math.abs(rel) < 67.5f;
+                mc.options.keyUp.setDown(fw);
+                mc.options.keyDown.setDown(Math.abs(rel) > 112.5f);
+                mc.options.keyRight.setDown(rel > 22.5f && rel < 157.5f);
+                mc.options.keyLeft.setDown(rel < -22.5f && rel > -157.5f);
+                mc.options.keySprint.setDown(false);
+                mc.options.keyJump.setDown(fw && p.horizontalCollision && p.onGround() && needStepUp(mc));
+                if (mineStuck > 25) {
+                    ignored.add(loot.getId());
+                    mineStuck = 0;
+                }
+                return;
+            }
+            mineLootTicks += 4;
+        }
+
         // to'xtamasdan yuramiz: faqat blokni qazib turgan paytdagina qadam to'xtaydi
-        if (isLoot && dh < 0.7) {
+        if (lootOnly && dh < 0.7) {
             forward = false;
             mineLootTicks += 4;
         }
-        if (!isLoot && dh < 1.2) forward = false;
+        if (!lootOnly && dh < 1.2) forward = false;
         mc.options.keyUp.setDown(forward);
         mc.options.keySprint.setDown(forward && d3 > 7.0);
         mc.options.keyJump.setDown(forward && p.horizontalCollision && p.onGround() && needStepUp(mc));
@@ -984,6 +1018,9 @@ public class ExampleModClient implements ClientModInitializer {
         mc.options.keyUp.setDown(false);
         mc.options.keyJump.setDown(false);
         mc.options.keySprint.setDown(false);
+        mc.options.keyLeft.setDown(false);
+        mc.options.keyRight.setDown(false);
+        mc.options.keyDown.setDown(false);
     }
 
     static boolean in(Item it, Item[] arr) {
