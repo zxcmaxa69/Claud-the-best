@@ -69,7 +69,7 @@ public class ExampleModClient implements ClientModInitializer {
     static KeyMapping toggleKey, menuKey;
     static boolean running = false;
 
-    static final int IDLE = 0, WALK = 1, OPEN = 2, TRADE = 3, HELP = 4, STORAGE = 5;
+    static final int IDLE = 0, WALK = 1, OPEN = 2, TRADE = 3, HELP = 4, STORAGE = 5, JUNK = 6;
     static int state = IDLE, station = 0, curLoc = -1, destId = 0, arriveState = OPEN, walkKey = 0, t = 0;
     static int sigBefore = 0;
     static double[] curTarget = new double[3];
@@ -101,7 +101,65 @@ public class ExampleModClient implements ClientModInitializer {
     static boolean spaceFull = false;
     static boolean did = false, passProgress = false;
 
-    // ---------- yordamchi ----------
+    // ---------- keraksiz itemlarni tashlash ----------
+    static final boolean DROP_JUNK = true;
+    static final Item[] JUNK_ITEMS = {
+            Items.LEATHER_HELMET, Items.LEATHER_CHESTPLATE, Items.LEATHER_LEGGINGS, Items.LEATHER_BOOTS,
+            Items.COBBLESTONE, Items.STONE_AXE, Items.STONE_SWORD, Items.WOODEN_PICKAXE};
+    static int junkPhase = 0, junkTick = 0, junkCooldown = 0;
+    static float junkYaw = 0f;
+
+    static boolean isJunk(ItemStack s) {
+        return !s.isEmpty() && in(s.getItem(), JUNK_ITEMS);
+    }
+
+    // Asosiy inventar (0..35) ichidan birinchi keraksiz item slotini topadi
+    static int findJunkSlot(Minecraft mc) {
+        for (int i = 0; i < 36; i++) {
+            if (isJunk(mc.player.getInventory().getItem(i))) return i;
+        }
+        return -1;
+    }
+
+    static void beginJunk(Minecraft mc) {
+        stopKeys(mc);
+        float yaw = mc.player.getYRot();
+        // avval o'ng tomon, yo'l yopiq bo'lsa chap tomon
+        float side = clear(mc, yaw + 90f, 2.0) ? 90f : (clear(mc, yaw - 90f, 2.0) ? -90f : 90f);
+        junkYaw = yaw + side;
+        junkPhase = 0;
+        junkTick = 0;
+        state = JUNK;
+        msg("Keraksiz item tashlanmoqda");
+    }
+
+    static void tickJunk(Minecraft mc) {
+        stopKeys(mc);
+        if (mc.screen != null) return;
+        junkTick++;
+        if (junkPhase == 0) { // yon tomonga burilish
+            mc.player.setYRot(approach(mc.player.getYRot(), junkYaw, 40f));
+            mc.player.setXRot(approach(mc.player.getXRot(), 0f, 20f));
+            boolean ok = Math.abs(Mth.wrapDegrees(junkYaw - mc.player.getYRot())) < 3f;
+            if (ok || junkTick > 20) {
+                junkPhase = 1;
+                junkTick = 0;
+            }
+            return;
+        }
+        if (junkTick % 3 != 0) return; // tashlashlar orasida kichik pauza
+        int slot = findJunkSlot(mc);
+        if (slot < 0 || junkTick > 150) {
+            // tugadi (yoki server tashlatmadi): yurishni davom ettirish
+            if (slot >= 0) junkCooldown = 200;
+            state = WALK;
+            return;
+        }
+        // THROW, button 1 = butun stakni tashlash
+        mc.gameMode.handleInventoryMouseClick(mc.player.inventoryMenu.containerId,
+                menuSlot(slot), 1, ClickType.THROW, mc.player);
+        }
+        // ---------- yordamchi ----------
     static void msg(String s) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player != null) mc.player.displayClientMessage(Component.literal(s), true); // ortada
@@ -252,7 +310,8 @@ public class ExampleModClient implements ClientModInitializer {
         }
         return best;
     }
-        // Nuqtaga silliq qarash. Qarab bo'lsa true
+
+    // Nuqtaga silliq qarash. Qarab bo'lsa true
     static boolean lookAtPoint(Minecraft mc, double x, double y, double z, float step) {
         Vec3 eye = mc.player.getEyePosition();
         double dx = x - eye.x;
@@ -317,8 +376,7 @@ public class ExampleModClient implements ClientModInitializer {
         }
         return best;
     }
-
-    // ---------- boshqaruv ----------
+        // ---------- boshqaruv ----------
     static void goToPoint(Minecraft mc, double[] target, int id, int arrive) {
         destId = id;
         arriveState = arrive;
@@ -379,6 +437,7 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     static void stop(String why) {
+        junkCooldown = 0;
         running = false;
         state = IDLE;
         stopKeys(Minecraft.getInstance());
@@ -507,7 +566,7 @@ public class ExampleModClient implements ClientModInitializer {
 
     // Enderchest blokiga qarab, haqiqiy nishon (crosshair) orqali o'ng tugma bosish
     static void openEcStep(Minecraft mc) {
-                if (mc.screen != null) return;
+        if (mc.screen != null) return;
         stopKeys(mc);
         t++;
         if (t > 260) {
@@ -762,7 +821,7 @@ public class ExampleModClient implements ClientModInitializer {
             }
 
             if (putState == 1) {
-                                if (carried.isEmpty()) {
+                if (carried.isEmpty()) {
                     putState = 2;
                     return;
                 }
@@ -812,9 +871,8 @@ public class ExampleModClient implements ClientModInitializer {
             t++;
             if (t >= 6) afterStorage(mc);
         }
-    }
-
-    // ---------- har tickda ----------
+            }
+                    // ---------- har tickda ----------
     static void tick(Minecraft mc) {
         while (menuKey.consumeClick()) {
             if (mc.screen == null) mc.setScreen(new AutoTradeScreen());
@@ -835,6 +893,8 @@ public class ExampleModClient implements ClientModInitializer {
             tickTrade(mc);
         } else if (state == STORAGE) {
             tickStorage(mc);
+        } else if (state == JUNK) {
+            tickJunk(mc);
         }
     }
 
@@ -862,6 +922,11 @@ public class ExampleModClient implements ClientModInitializer {
     static void tickWalk(Minecraft mc) {
         if (mc.screen != null) {
             stopKeys(mc);
+            return;
+        }
+        if (junkCooldown > 0) junkCooldown--;
+        if (DROP_JUNK && junkCooldown == 0 && findJunkSlot(mc) >= 0) {
+            beginJunk(mc);
             return;
         }
         ItemEntity loot = findLoot(mc);
@@ -961,9 +1026,8 @@ public class ExampleModClient implements ClientModInitializer {
         mc.options.keyUp.setDown(aligned);
         mc.options.keySprint.setDown(true);
         mc.options.keyJump.setDown(mc.player.onGround()); // sakrab yugurish
-    }
-
-    // ===== VILLAGERNI OCHISH (silliq qarab, qo'l qimirlab) =====
+            }
+        // ===== VILLAGERNI OCHISH (silliq qarab, qo'l qimirlab) =====
     static void tickOpen(Minecraft mc) {
         if (mc.screen instanceof MerchantScreen) {
             state = TRADE;
@@ -1017,7 +1081,7 @@ public class ExampleModClient implements ClientModInitializer {
             }
         }
         for (int i = from; i < total; i++) {
-                        if (menu.getSlot(i).getItem().isEmpty()) return i;
+            if (menu.getSlot(i).getItem().isEmpty()) return i;
         }
         return -1;
     }
@@ -1271,3 +1335,4 @@ public class ExampleModClient implements ClientModInitializer {
         }
     }
                 }
+            
