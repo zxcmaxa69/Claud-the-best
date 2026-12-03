@@ -77,7 +77,7 @@ public class ExampleModClient implements ClientModInitializer {
     static KeyMapping toggleKey, menuKey;
     static boolean running = false;
 
-    static final int IDLE = 0, WALK = 1, OPEN = 2, TRADE = 3, HELP = 4, STORAGE = 5, JUNK = 6;
+    static final int IDLE = 0, WALK = 1, OPEN = 2, TRADE = 3, HELP = 4, STORAGE = 5, ST_JUNK = 6;
     static int state = IDLE, station = 0, curLoc = -1, destId = 0, arriveState = OPEN, walkKey = 0, t = 0;
     static int sigBefore = 0;
     static double[] curTarget = new double[3];
@@ -357,7 +357,7 @@ public class ExampleModClient implements ClientModInitializer {
         junkYaw = yaw + side;
         junkPhase = 0;
         junkTick = 0;
-        state = JUNK;
+        state = ST_JUNK;
         msg("Keraksiz item tashlanmoqda");
     }
 
@@ -1133,7 +1133,7 @@ public class ExampleModClient implements ClientModInitializer {
             tickTrade(mc);
         } else if (state == STORAGE) {
             tickStorage(mc);
-        } else if (state == JUNK) {
+        } else if (state == ST_JUNK) {
             tickJunk(mc);
         }
     }
