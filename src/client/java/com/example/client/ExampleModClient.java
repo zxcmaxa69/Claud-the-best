@@ -1,6 +1,7 @@
 package com.example.client;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
@@ -109,6 +110,172 @@ public class ExampleModClient implements ClientModInitializer {
     static boolean spaceFull = false;
     static boolean did = false, passProgress = false;
 
+    // ---------- CHAT HELPER ----------
+    static boolean chatAuto = false;   // auto javob (faqat mod ishlab turganda javob beradi)
+    static boolean chatPause = true;   // javob yozilguncha joyida to'xtab turadi
+    static int chatPage = 0;
+    static final int RULE_PAGE = 4; // bir varoqdagi qatorlar soni
+    static final List<String[]> RULES = defaultRules();
+
+    static List<String[]> defaultRules() {
+        List<String[]> l = new ArrayList<>();
+        l.add(new String[]{"qq", "qq"});
+        l.add(new String[]{"qq jg nma gap", "qq jg tinch ozizdachi nma gap"});
+        l.add(new String[]{"qalesan|qalesan dus|qalesan dust|qalesan do'st", "tinc ozinci"});
+        l.add(new String[]{"go duel ezz|duel ezz|ezz", "yoqal e dets"});
+        l.add(new String[]{"duel", "yoq xozir vaqtim yoq"});
+        l.add(new String[]{"ultra|super|comprest|crystal|netherite", "ozimda yoq ku ozimga kk ku"});
+        l.add(new String[]{"nma qvos|nima qvos|nma qlvos|nima qilyapsan|nma qilyapsan", "ish"});
+        l.add(new String[]{"minega|mine ga|obkrb|olib bor|olib qoy", "uzur xozir vaqtim yoq"});
+        return l;
+    }
+
+    static final java.util.concurrent.ConcurrentLinkedQueue<String> CHAT_QUEUE =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    static final java.util.regex.Pattern WHISPER_ARROW =
+            java.util.regex.Pattern.compile("^\\[(.+?)\\s*-+>\\s*(.+?)\\]\\s*(.*)$");
+    static final java.util.regex.Pattern WHISPER_VANILLA =
+            java.util.regex.Pattern.compile("^(\\S+) whispers to you: (.*)$");
+    static boolean replyPending = false;
+    static int replyDelay = 0, chatCooldown = 0, lastSentAge = 0;
+    static String replyTarget = null, replyText = null, lastSentText = "";
+    static final java.util.Random RND = new java.util.Random();
+
+    static Path chatFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("autotrade_chat.txt");
+    }
+
+    static void saveChat() {
+        try {
+            List<String> l = new ArrayList<>();
+            l.add("bail\t" + bailChat);
+            l.add("auto\t" + (chatAuto ? "1" : "0"));
+            l.add("pause\t" + (chatPause ? "1" : "0"));
+            for (String[] r : RULES) {
+                if (!r[0].trim().isEmpty() || !r[1].trim().isEmpty()) l.add("r\t" + r[0] + "\t" + r[1]);
+            }
+            Files.write(chatFile(), l, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            // saqlab bo'lmadi: xotirada qoladi
+        }
+    }
+
+    static void loadChat() {
+        try {
+            Path f = chatFile();
+            if (!Files.exists(f)) return;
+            RULES.clear();
+            for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
+                String[] p = line.split("\t", 3);
+                if (p.length >= 2 && p[0].equals("bail")) bailChat = p[1];
+                else if (p.length >= 2 && p[0].equals("auto")) chatAuto = p[1].equals("1");
+                else if (p.length >= 2 && p[0].equals("pause")) chatPause = p[1].equals("1");
+                else if (p.length == 3 && p[0].equals("r")) RULES.add(new String[]{p[1], p[2]});
+            }
+        } catch (IOException e) {
+            // standart qiymatlar qoladi
+        }
+    }
+
+    static boolean containsWord(String text, String kw) {
+        return java.util.regex.Pattern.compile("(?<![\\p{L}\\p{N}])" + java.util.regex.Pattern.quote(kw)
+                + "(?![\\p{L}\\p{N}])").matcher(text).find();
+    }
+
+    static String lastName(String s) {
+        String[] t = s.trim().split("\\s+");
+        return t[t.length - 1].replaceAll("[^A-Za-z0-9_]", "");
+    }
+
+    static boolean fromMe(String text, String me) {
+        return java.util.regex.Pattern.compile("^[^\\p{L}\\p{N}_]*(\\[[^\\]]*\\]\\s*)*"
+                + java.util.regex.Pattern.quote(me) + "\\s*[:»>\\]]",
+                java.util.regex.Pattern.CASE_INSENSITIVE).matcher(text).find();
+    }
+
+    // Eng uzun (eng aniq) kalit so'z topilgan qoidaning javobi tanlanadi
+    static String matchReply(String body) {
+        String t = body.toLowerCase();
+        String best = null;
+        int bestLen = -1;
+        for (String[] r : RULES) {
+            if (r[0].trim().isEmpty() || r[1].trim().isEmpty()) continue;
+            for (String kw : r[0].split("\\|")) {
+                String k = kw.trim().toLowerCase();
+                if (!k.isEmpty() && k.length() > bestLen && containsWord(t, k)) {
+                    best = r[1].trim();
+                    bestLen = k.length();
+                }
+            }
+        }
+        return best;
+    }
+
+    static void handleChatLine(Minecraft mc, String raw) {
+        String me = mc.getUser().getName();
+        String text = raw.trim();
+        String sender = null;
+        String body;
+        java.util.regex.Matcher m = WHISPER_ARROW.matcher(text);
+        if (m.matches()) {
+            String from = lastName(m.group(1));
+            String to = lastName(m.group(2));
+            if (from.equalsIgnoreCase(me) || !to.equalsIgnoreCase(me)) return;
+            sender = from;
+            body = m.group(3);
+        } else {
+            m = WHISPER_VANILLA.matcher(text);
+            if (m.matches()) {
+                sender = lastName(m.group(1));
+                if (sender.equalsIgnoreCase(me)) return;
+                body = m.group(2);
+            } else {
+                // ommaviy chat: nikim gapda bor bo'lsa (boshida, oxirida yoki o'rtasida)
+                if (!containsWord(text.toLowerCase(), me.toLowerCase())) return;
+                if (fromMe(text, me)) return;
+                if (lastSentAge > 0 && !lastSentText.isEmpty()
+                        && text.toLowerCase().contains(lastSentText.toLowerCase())) return;
+                body = text.replaceAll("(?i)" + java.util.regex.Pattern.quote(me), " ");
+            }
+        }
+        String reply = matchReply(body);
+        if (reply == null || replyPending || chatCooldown > 0) return;
+        replyPending = true;
+        replyTarget = sender;
+        replyText = reply;
+        // odamdek yozish vaqti
+        replyDelay = Math.min(150, 30 + reply.length() * 4 + RND.nextInt(20));
+    }
+
+    static void tickChat(Minecraft mc) {
+        if (mc.player == null || mc.getConnection() == null) {
+            CHAT_QUEUE.clear();
+            replyPending = false;
+            return;
+        }
+        String line;
+        while ((line = CHAT_QUEUE.poll()) != null) {
+            if (chatAuto && running) handleChatLine(mc, line);
+        }
+        if (chatCooldown > 0) chatCooldown--;
+        if (lastSentAge > 0) lastSentAge--;
+        if (replyPending) {
+            if (!chatAuto || !running) {
+                replyPending = false;
+                return;
+            }
+            replyDelay--;
+            if (replyDelay <= 0) {
+                if (replyTarget != null) mc.getConnection().sendCommand("msg " + replyTarget + " " + replyText);
+                else mc.getConnection().sendChat(replyText);
+                lastSentText = replyText;
+                lastSentAge = 200;
+                chatCooldown = 100;
+                replyPending = false;
+            }
+        }
+    }
+
     // ---------- MINER ----------
     static final int ST_MINER = 7;
     static final int SM_BLOCKS = 0, SM_PICK = 1, SM_DEPOSIT = 2;
@@ -119,6 +286,14 @@ public class ExampleModClient implements ClientModInitializer {
     static final int KEEP_STACKS = 2;   // enderchestga qo'yganda inventarda qoladigan block stak soni
     static final Item[] PICKS = {Items.NETHERITE_PICKAXE, Items.DIAMOND_PICKAXE, Items.IRON_PICKAXE};
     static final String[] MINER_CMDS = {"/warp vip", "/warp pro", "/warp mvp", "/warp elite", "/warp immortal"};
+    static final String[] MINER_XYZ = {"", "", "", "", ""}; // har bir warp koordinatasi: "x y z" (bo'sh bo'lsa tekshirilmaydi)
+    static final double ARRIVE_TOL = 40.0;   // warpga tushgandan keyin koordinatadan shuncha blokkacha og'ish mumkin
+    static final double MINE_RADIUS = 150.0; // mine paytida koordinatadan shuncha uzoqlashsa teleport deb hisoblanadi
+    static final double JUMP_DIST = 4.0;     // bir tickda shuncha blokdan ko'p siljish = teleport
+    static String bailChat = "ketdim man, e bo'madi nimadur";
+    static int bailTimer = 0;
+    static double lastX = 0, lastZ = 0;
+    static boolean lastPosSet = false;
     static final boolean[] MINER_ON = {true, true, true, true, true}; // har bir komandani yoqish/o'chirish
     static boolean minerWithPeople = false; // "Odam bilan": warpda odam bo'lsa keyingisiga o'tadi
     static boolean minerAuto = true;        // block tugasa o'zi mine'ga boradi
@@ -146,6 +321,7 @@ public class ExampleModClient implements ClientModInitializer {
             StringBuilder on = new StringBuilder("on=");
             for (boolean b : MINER_ON) on.append(b ? "1" : "0");
             l.add(on.toString());
+            for (int i = 0; i < MINER_XYZ.length; i++) l.add("xyz" + i + "=" + MINER_XYZ[i]);
             l.add("odam=" + (minerWithPeople ? "1" : "0"));
             l.add("auto=" + (minerAuto ? "1" : "0"));
             Files.write(minerFile(), l, StandardCharsets.UTF_8);
@@ -163,6 +339,9 @@ public class ExampleModClient implements ClientModInitializer {
                 if (line.startsWith("on=")) {
                     String v = line.substring(3);
                     for (int i = 0; i < MINER_ON.length && i < v.length(); i++) MINER_ON[i] = v.charAt(i) == '1';
+                } else if (line.startsWith("xyz") && line.length() > 4 && line.charAt(4) == '=') {
+                    int xi = line.charAt(3) - '0';
+                    if (xi >= 0 && xi < MINER_XYZ.length) MINER_XYZ[xi] = line.substring(5);
                 } else if (line.startsWith("odam=")) minerWithPeople = line.endsWith("1");
                 else if (line.startsWith("auto=")) minerAuto = line.endsWith("1");
                 else if (ci < MINER_CMDS.length) MINER_CMDS[ci++] = line;
@@ -170,6 +349,56 @@ public class ExampleModClient implements ClientModInitializer {
         } catch (IOException e) {
             // standart qiymatlar qoladi
         }
+    }
+
+    // "x y z" yoki "x z" -> {x, y, z} (noto'g'ri yoki bo'sh bo'lsa null)
+    static double[] coordOf(int idx) {
+        if (idx < 0 || idx >= MINER_XYZ.length) return null;
+        String t = MINER_XYZ[idx] == null ? "" : MINER_XYZ[idx].trim();
+        if (t.isEmpty()) return null;
+        String[] parts = t.split("[\\s,;]+");
+        try {
+            if (parts.length == 3) {
+                return new double[]{Double.parseDouble(parts[0]), Double.parseDouble(parts[1]), Double.parseDouble(parts[2])};
+            }
+            if (parts.length == 2) {
+                return new double[]{Double.parseDouble(parts[0]), 0.0, Double.parseDouble(parts[1])};
+            }
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        return null;
+    }
+
+    // Mine paytida kutilmagan teleport bo'lsa: o'chadi, chatga yozadi va o'yindan chiqadi
+    static void bailOut(Minecraft mc, String why) {
+        stop(why);
+        if (!bailChat.trim().isEmpty()) mc.getConnection().sendChat(bailChat);
+        bailTimer = 20;
+    }
+
+    static boolean checkTeleport(Minecraft mc) {
+        double x = mc.player.getX();
+        double z = mc.player.getZ();
+        if (lastPosSet) {
+            double d = Math.sqrt((x - lastX) * (x - lastX) + (z - lastZ) * (z - lastZ));
+            if (d > JUMP_DIST) {
+                bailOut(mc, "kutilmagan teleport");
+                return true;
+            }
+        }
+        lastX = x;
+        lastZ = z;
+        lastPosSet = true;
+        double[] c = coordOf(warpIdx);
+        if (c != null) {
+            double d = Math.sqrt((x - c[0]) * (x - c[0]) + (z - c[2]) * (z - c[2]));
+            if (d > MINE_RADIUS) {
+                bailOut(mc, "bu joy emas (koordinata mos kelmadi)");
+                return true;
+            }
+        }
+        return false;
     }
 
     static int findPickSlot(Minecraft mc) {
@@ -363,6 +592,7 @@ public class ExampleModClient implements ClientModInitializer {
 
     static void tickMiner(Minecraft mc) {
         mtick++;
+        if (mst != MS_MINE) lastPosSet = false;
         if (mst == MS_PICK) {
             if (findPickSlot(mc) >= 0) {
                 beginWarp(mc, 0);
@@ -378,6 +608,15 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
         if (mst == MS_CHECK) {
+            double[] wc = coordOf(warpIdx);
+            if (wc != null) {
+                double wd = Math.sqrt((mc.player.getX() - wc[0]) * (mc.player.getX() - wc[0])
+                        + (mc.player.getZ() - wc[2]) * (mc.player.getZ() - wc[2]));
+                if (wd > ARRIVE_TOL) {
+                    stop("Bu joy emas: " + cleanCmd(MINER_CMDS[warpIdx]) + " koordinatasiga mos kelmadi");
+                    return;
+                }
+            }
             if (minerWithPeople && playersNear(mc)) {
                 int nx = nextWarp(warpIdx + 1);
                 if (nx < 0) {
@@ -401,6 +640,7 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
         if (mst == MS_MINE) {
+            if (checkTeleport(mc)) return;
             tickMine(mc);
             return;
         }
@@ -1800,7 +2040,18 @@ public class ExampleModClient implements ClientModInitializer {
             if (running) stop("V bosildi");
             else start();
         }
+        if (bailTimer > 0) {
+            bailTimer--;
+            if (bailTimer == 0 && mc.getConnection() != null) {
+                mc.getConnection().getConnection().disconnect(Component.literal("AutoTrade: kutilmagan teleport"));
+            }
+        }
+        tickChat(mc);
         if (!running || mc.player == null || mc.level == null || mc.gameMode == null) return;
+        if (replyPending && chatPause && !mc.player.isFallFlying()) { // javob yozilayotganda joyida turadi
+            stopKeys(mc);
+            return;
+        }
 
         if (state == HELP) {
             tickHelp(mc);
@@ -2148,11 +2399,17 @@ public class ExampleModClient implements ClientModInitializer {
 
         loadJunk();
         loadMiner();
+        loadChat();
+        ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
+            if (!overlay) CHAT_QUEUE.add(message.getString());
+        });
+        ClientReceiveMessageEvents.CHAT.register((message, signed, sender, params, ts) ->
+                CHAT_QUEUE.add(message.getString()));
         ClientTickEvents.END_CLIENT_TICK.register(mc -> tick(mc));
     }
 
     // ---------- Menyu ----------
-    static int menuTab = 0; // 0 = vileger, 1 = enderchest, 2 = axlatlar, 3 = miner
+    static int menuTab = 0; // 0 = vileger, 1 = enderchest, 2 = axlatlar, 3 = miner, 4 = chat
 
     static String fmt(double v) {
         return String.valueOf(Math.round(v * 10.0) / 10.0);
@@ -2173,6 +2430,10 @@ public class ExampleModClient implements ClientModInitializer {
         private final EditBox[][] boxes = new EditBox[N][3];
         private final EditBox[] eb = new EditBox[3];
         private final EditBox[] cmdBox = new EditBox[5];
+        private final EditBox[] xyzBox = new EditBox[5];
+        private EditBox bailBox;
+        private final EditBox[] ruleKw = new EditBox[4];
+        private final EditBox[] ruleRep = new EditBox[4];
         private EditBox addBox;
         private Button statusBtn;
         static final int JROWS = 5;
@@ -2195,8 +2456,19 @@ public class ExampleModClient implements ClientModInitializer {
             } else if (menuTab == 3) {
                 for (int i = 0; i < 5; i++) {
                     if (cmdBox[i] != null) MINER_CMDS[i] = cmdBox[i].getValue().trim();
+                    if (xyzBox[i] != null) MINER_XYZ[i] = xyzBox[i].getValue().trim();
                 }
                 saveMiner();
+            } else if (menuTab == 4) {
+                if (bailBox != null) bailChat = bailBox.getValue().trim();
+                for (int r = 0; r < RULE_PAGE; r++) {
+                    int idx = chatPage * RULE_PAGE + r;
+                    if (idx < RULES.size() && ruleKw[r] != null && ruleRep[r] != null) {
+                        RULES.get(idx)[0] = ruleKw[r].getValue().trim();
+                        RULES.get(idx)[1] = ruleRep[r].getValue().trim();
+                    }
+                }
+                saveChat();
             }
         }
 
@@ -2220,16 +2492,17 @@ public class ExampleModClient implements ClientModInitializer {
                 this.rebuildWidgets();
             }).bounds(4, 6, 80, 18).build());
 
-            int tx = Math.max(cx - 152, 88);
-            String[] tabNames = {"Vileger", "Enderchest", "Axlatlar", "Miner"};
-            for (int ti2 = 0; ti2 < 4; ti2++) {
+            int tabW = Math.max(40, Math.min(62, (this.width - 94) / 5));
+            int tx = Math.max(90, cx - (5 * (tabW + 2)) / 2);
+            String[] tabNames = {"Vileger", "Ender", "Axlatlar", "Miner", "Chat"};
+            for (int ti2 = 0; ti2 < 5; ti2++) {
                 final int tabId = ti2;
                 this.addRenderableWidget(Button.builder(
                         Component.literal(menuTab == tabId ? "[" + tabNames[tabId] + "]" : tabNames[tabId]), btn -> {
                             saveBoxes();
                             menuTab = tabId;
                             this.rebuildWidgets();
-                        }).bounds(tx + tabId * 76, 6, 74, 18).build());
+                        }).bounds(tx + tabId * (tabW + 2), 6, tabW, 18).build());
             }
 
             int by;
@@ -2326,14 +2599,20 @@ public class ExampleModClient implements ClientModInitializer {
                 statusBtn.active = false;
                 this.addRenderableWidget(statusBtn);
                 by = ay + 48;
-            } else {
+            } else if (menuTab == 3) {
                 for (int i = 0; i < 5; i++) {
-                    EditBox cb = new EditBox(this.font, cx - 130, 32 + i * 24, 200, 20, Component.literal("cmd" + (i + 1)));
+                    EditBox cb = new EditBox(this.font, cx - 136, 32 + i * 24, 118, 20, Component.literal("cmd" + (i + 1)));
                     cb.setHint(Component.literal((i + 1) + "-komanda: /warp ..."));
                     cb.setMaxLength(60);
                     cb.setValue(MINER_CMDS[i]);
                     cmdBox[i] = cb;
                     this.addRenderableWidget(cb);
+                    EditBox xb = new EditBox(this.font, cx - 14, 32 + i * 24, 104, 20, Component.literal("xyz" + (i + 1)));
+                    xb.setHint(Component.literal("x y z"));
+                    xb.setMaxLength(40);
+                    xb.setValue(MINER_XYZ[i]);
+                    xyzBox[i] = xb;
+                    this.addRenderableWidget(xb);
                     final int ci = i;
                     this.addRenderableWidget(Button.builder(
                             Component.literal(MINER_ON[i] ? "ON" : "OFF"), btn -> {
@@ -2341,7 +2620,7 @@ public class ExampleModClient implements ClientModInitializer {
                                 MINER_ON[ci] = !MINER_ON[ci];
                                 saveMiner();
                                 this.rebuildWidgets();
-                            }).bounds(cx + 74, 32 + i * 24, 56, 20).build());
+                            }).bounds(cx + 94, 32 + i * 24, 42, 20).build());
                 }
                 int ty = 32 + 5 * 24 + 2;
                 this.addRenderableWidget(Button.builder(
@@ -2364,6 +2643,86 @@ public class ExampleModClient implements ClientModInitializer {
                     startMinerOnly();
                 }).bounds(cx - 130, ty + 24, 260, 20).build());
                 by = ty + 50;
+            } else {
+                bailBox = new EditBox(this.font, cx - 130, 30, 260, 20, Component.literal("bail"));
+                bailBox.setHint(Component.literal("Chiqishdan oldin chatga yoziladigan xabar"));
+                bailBox.setMaxLength(100);
+                bailBox.setValue(bailChat);
+                this.addRenderableWidget(bailBox);
+                this.addRenderableWidget(Button.builder(
+                        Component.literal("Auto javob: " + (chatAuto ? "ON" : "OFF")), btn -> {
+                            saveBoxes();
+                            chatAuto = !chatAuto;
+                            saveChat();
+                            this.rebuildWidgets();
+                        }).bounds(cx - 130, 52, 128, 20).build());
+                this.addRenderableWidget(Button.builder(
+                        Component.literal("Yozish pauzasi: " + (chatPause ? "ON" : "OFF")), btn -> {
+                            saveBoxes();
+                            chatPause = !chatPause;
+                            saveChat();
+                            this.rebuildWidgets();
+                        }).bounds(cx + 2, 52, 128, 20).build());
+                int cpages = Math.max(1, (RULES.size() + RULE_PAGE - 1) / RULE_PAGE);
+                if (chatPage >= cpages) chatPage = cpages - 1;
+                if (chatPage < 0) chatPage = 0;
+                for (int r = 0; r < RULE_PAGE; r++) {
+                    ruleKw[r] = null;
+                    ruleRep[r] = null;
+                }
+                for (int r = 0; r < RULE_PAGE; r++) {
+                    int idx = chatPage * RULE_PAGE + r;
+                    if (idx >= RULES.size()) break;
+                    int ry = 76 + r * 22;
+                    EditBox kb = new EditBox(this.font, cx - 130, ry, 100, 20, Component.literal("kw" + idx));
+                    kb.setHint(Component.literal("o'yinchi gapi"));
+                    kb.setMaxLength(200);
+                    kb.setValue(RULES.get(idx)[0]);
+                    ruleKw[r] = kb;
+                    this.addRenderableWidget(kb);
+                    EditBox rb = new EditBox(this.font, cx - 26, ry, 126, 20, Component.literal("rep" + idx));
+                    rb.setHint(Component.literal("sizning gapingiz"));
+                    rb.setMaxLength(100);
+                    rb.setValue(RULES.get(idx)[1]);
+                    ruleRep[r] = rb;
+                    this.addRenderableWidget(rb);
+                    final int di = idx;
+                    this.addRenderableWidget(Button.builder(Component.literal("X"), btn -> {
+                        saveBoxes();
+                        if (di < RULES.size()) RULES.remove(di);
+                        saveChat();
+                        this.rebuildWidgets();
+                    }).bounds(cx + 104, ry, 26, 20).build());
+                }
+                int ny = 76 + RULE_PAGE * 22 + 2;
+                this.addRenderableWidget(Button.builder(Component.literal("<"), btn -> {
+                    saveBoxes();
+                    if (chatPage > 0) chatPage--;
+                    this.rebuildWidgets();
+                }).bounds(cx - 130, ny, 40, 18).build());
+                Button cpg = Button.builder(Component.literal("Varoq " + (chatPage + 1) + " / " + cpages), btn -> { })
+                        .bounds(cx - 86, ny, 172, 18).build();
+                cpg.active = false;
+                this.addRenderableWidget(cpg);
+                this.addRenderableWidget(Button.builder(Component.literal(">"), btn -> {
+                    saveBoxes();
+                    if (chatPage < cpages - 1) chatPage++;
+                    this.rebuildWidgets();
+                }).bounds(cx + 90, ny, 40, 18).build());
+                this.addRenderableWidget(Button.builder(Component.literal("Yangi so'z"), btn -> {
+                    saveBoxes();
+                    RULES.add(new String[]{"", ""});
+                    chatPage = (RULES.size() - 1) / RULE_PAGE;
+                    this.rebuildWidgets();
+                }).bounds(cx - 130, ny + 20, 128, 18).build());
+                this.addRenderableWidget(Button.builder(Component.literal("Yangi varoq"), btn -> {
+                    saveBoxes();
+                    while (RULES.size() % RULE_PAGE != 0) RULES.add(new String[]{"", ""});
+                    for (int k = 0; k < RULE_PAGE; k++) RULES.add(new String[]{"", ""});
+                    chatPage = (RULES.size() - 1) / RULE_PAGE;
+                    this.rebuildWidgets();
+                }).bounds(cx + 2, ny + 20, 128, 18).build());
+                by = ny + 44;
             }
 
             this.addRenderableWidget(Button.builder(Component.literal("START"), btn -> {
