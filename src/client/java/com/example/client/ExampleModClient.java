@@ -304,7 +304,7 @@ public class ExampleModClient implements ClientModInitializer {
     static final Map<java.util.UUID, Double> PREV_DIST = new HashMap<>();
     static String bailChat = "ketdim man, e bo'madi nimadur";
     static int bailTimer = 0;
-    static double lastX = 0, lastZ = 0;
+    static double lastX = 0, lastY = 0, lastZ = 0;
     static boolean lastPosSet = false;
     static final boolean[] MINER_ON = {true, true, true, true, true}; // har bir komandani yoqish/o'chirish
     static boolean minerWithPeople = false; // "Odam bilan": warpda odam bo'lsa keyingisiga o'tadi
@@ -471,15 +471,18 @@ public class ExampleModClient implements ClientModInitializer {
 
     static boolean checkTeleport(Minecraft mc) {
         double x = mc.player.getX();
+        double y = mc.player.getY();
         double z = mc.player.getZ();
         if (lastPosSet) {
-            double d = Math.sqrt((x - lastX) * (x - lastX) + (z - lastZ) * (z - lastZ));
+            // balandlik ham hisobga olinadi (yiqilish bir tickda ~4 blokdan oshmaydi)
+            double d = Math.sqrt((x - lastX) * (x - lastX) + (y - lastY) * (y - lastY) + (z - lastZ) * (z - lastZ));
             if (d > JUMP_DIST) {
                 bailOut(mc, "kutilmagan teleport");
                 return true;
             }
         }
         lastX = x;
+        lastY = y;
         lastZ = z;
         lastPosSet = true;
         double[] c = coordOf(warpIdx);
@@ -539,27 +542,42 @@ public class ExampleModClient implements ClientModInitializer {
         return hp.equals(target) || !badObs.contains(hp.asLong());
     }
 
-    static BlockPos findMineTarget(Minecraft mc) {
+    // Qazish ketma-ketligi: 0 = emerald, 1 = diamond, 2 = gold va iron
+    static int blockRank(Minecraft mc, BlockPos p) {
+        var bs = mc.level.getBlockState(p);
+        if (bs.is(Blocks.EMERALD_BLOCK)) return 0;
+        if (bs.is(Blocks.DIAMOND_BLOCK)) return 1;
+        return 2;
+    }
+
+    record MineCand(BlockPos p, int rank, double d) {}
+
+    // rankBelow dan past (muhimroq) bloklar ichidan eng yaqinini topadi.
+    // strict = true bo'lsa, faqat to'siqsiz yetib boriladigan nishon qaytaradi (yo'q bo'lsa null).
+    static BlockPos findMineTarget(Minecraft mc, int rankBelow, boolean strict) {
         BlockPos base = mc.player.blockPosition();
-        List<BlockPos> cand = new ArrayList<>();
+        List<MineCand> cand = new ArrayList<>();
         for (int x = -MINE_BOX_X; x <= MINE_BOX_X; x++) {
             for (int y = -MINE_BOX_Y; y <= MINE_BOX_Y; y++) {
                 for (int z = -MINE_BOX_Z; z <= MINE_BOX_Z; z++) {
                     BlockPos p = base.offset(x, y, z);
                     if (mineBad.contains(p.asLong()) || !isMineBlock(mc, p)) continue;
-                    cand.add(p);
+                    int rk = blockRank(mc, p);
+                    if (rk >= rankBelow) continue;
+                    cand.add(new MineCand(p, rk, p.distSqr(base)));
                 }
             }
         }
         if (cand.isEmpty()) return null;
-        cand.sort(java.util.Comparator.comparingDouble(q -> q.distSqr(base)));
+        // avval emerald, keyin diamond, keyin gold/iron; bir xillar ichida eng yaqini
+        cand.sort(java.util.Comparator.comparingInt(MineCand::rank).thenComparingDouble(MineCand::d));
         Vec3 eye = mc.player.getEyePosition();
         int tested = 0;
-        for (BlockPos q : cand) {
-            if (mineReachable(mc, eye, q)) return q;
+        for (MineCand c : cand) {
+            if (mineReachable(mc, eye, c.p())) return c.p();
             if (++tested >= 40) break;
         }
-        return cand.get(0);
+        return strict ? null : cand.get(0).p();
     }
 
     static void storageFail(Minecraft mc, String why) {
@@ -1007,8 +1025,22 @@ public class ExampleModClient implements ClientModInitializer {
         if (mineTarget != null && (mineBad.contains(mineTarget.asLong()) || !isMineBlock(mc, mineTarget))) {
             mineTarget = null;
         }
+        // gold/iron/diamond qazilayotganda emerald (yoki diamond) paydo bo'lsa, o'shanga o'tamiz
+        if (mineTarget != null && mineTicks > 0 && mineTicks % 20 == 0) {
+            int cur = blockRank(mc, mineTarget);
+            if (cur > 0) {
+                BlockPos better = findMineTarget(mc, cur, true);
+                if (better != null) {
+                    mineTarget = better;
+                    mineTicks = 0;
+                    mineStuck = 0;
+                    digPos = null;
+                    digTicks = 0;
+                }
+            }
+        }
         if (mineTarget == null) {
-            mineTarget = findMineTarget(mc);
+            mineTarget = findMineTarget(mc, 3, false);
             mineTicks = 0;
             mineStuck = 0;
         }
