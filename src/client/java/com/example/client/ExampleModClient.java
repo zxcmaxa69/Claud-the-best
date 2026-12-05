@@ -304,7 +304,7 @@ public class ExampleModClient implements ClientModInitializer {
     static final Map<java.util.UUID, Double> PREV_DIST = new HashMap<>();
     static String bailChat = "ketdim man, e bo'madi nimadur";
     static int bailTimer = 0;
-    static double lastX = 0, lastZ = 0;
+    static double lastX = 0, lastY = 0, lastZ = 0;
     static boolean lastPosSet = false;
     static final boolean[] MINER_ON = {true, true, true, true, true}; // har bir komandani yoqish/o'chirish
     static boolean minerWithPeople = false; // "Odam bilan": warpda odam bo'lsa keyingisiga o'tadi
@@ -315,6 +315,9 @@ public class ExampleModClient implements ClientModInitializer {
     static BlockPos mineTarget = null;
     static Set<Long> mineBad = new HashSet<>();
     static Set<Long> badObs = new HashSet<>();   // sindirib bo'lmaydigan yoki juda uzoq sinadigan to'siq bloklar
+    static boolean lootDig = false;              // yerdagi blok devor ortida qolgan: devorni qazib boramiz
+    static int lootDigTicks = 0;
+    static BlockPos lootDigPos = null;
     static BlockPos digPos = null;               // hozir sindirilayotgan to'siq blok
     static int digTicks = 0;                     // shu blokni necha tick sindirayapmiz
     static Map<Integer, Integer> depClicks = new HashMap<>();
@@ -471,15 +474,18 @@ public class ExampleModClient implements ClientModInitializer {
 
     static boolean checkTeleport(Minecraft mc) {
         double x = mc.player.getX();
+        double y = mc.player.getY();
         double z = mc.player.getZ();
         if (lastPosSet) {
-            double d = Math.sqrt((x - lastX) * (x - lastX) + (z - lastZ) * (z - lastZ));
+            // balandlik ham hisobga olinadi (yiqilish bir tickda ~4 blokdan oshmaydi)
+            double d = Math.sqrt((x - lastX) * (x - lastX) + (y - lastY) * (y - lastY) + (z - lastZ) * (z - lastZ));
             if (d > JUMP_DIST) {
                 bailOut(mc, "kutilmagan teleport");
                 return true;
             }
         }
         lastX = x;
+        lastY = y;
         lastZ = z;
         lastPosSet = true;
         double[] c = coordOf(warpIdx);
@@ -539,27 +545,42 @@ public class ExampleModClient implements ClientModInitializer {
         return hp.equals(target) || !badObs.contains(hp.asLong());
     }
 
-    static BlockPos findMineTarget(Minecraft mc) {
+    // Qazish ketma-ketligi: 0 = emerald, 1 = diamond, 2 = gold va iron
+    static int blockRank(Minecraft mc, BlockPos p) {
+        var bs = mc.level.getBlockState(p);
+        if (bs.is(Blocks.EMERALD_BLOCK)) return 0;
+        if (bs.is(Blocks.DIAMOND_BLOCK)) return 1;
+        return 2;
+    }
+
+    record MineCand(BlockPos p, int rank, double d) {}
+
+    // rankBelow dan past (muhimroq) bloklar ichidan eng yaqinini topadi.
+    // strict = true bo'lsa, faqat to'siqsiz yetib boriladigan nishon qaytaradi (yo'q bo'lsa null).
+    static BlockPos findMineTarget(Minecraft mc, int rankBelow, boolean strict) {
         BlockPos base = mc.player.blockPosition();
-        List<BlockPos> cand = new ArrayList<>();
+        List<MineCand> cand = new ArrayList<>();
         for (int x = -MINE_BOX_X; x <= MINE_BOX_X; x++) {
             for (int y = -MINE_BOX_Y; y <= MINE_BOX_Y; y++) {
                 for (int z = -MINE_BOX_Z; z <= MINE_BOX_Z; z++) {
                     BlockPos p = base.offset(x, y, z);
                     if (mineBad.contains(p.asLong()) || !isMineBlock(mc, p)) continue;
-                    cand.add(p);
+                    int rk = blockRank(mc, p);
+                    if (rk >= rankBelow) continue;
+                    cand.add(new MineCand(p, rk, p.distSqr(base)));
                 }
             }
         }
         if (cand.isEmpty()) return null;
-        cand.sort(java.util.Comparator.comparingDouble(q -> q.distSqr(base)));
+        // avval emerald, keyin diamond, keyin gold/iron; bir xillar ichida eng yaqini
+        cand.sort(java.util.Comparator.comparingInt(MineCand::rank).thenComparingDouble(MineCand::d));
         Vec3 eye = mc.player.getEyePosition();
         int tested = 0;
-        for (BlockPos q : cand) {
-            if (mineReachable(mc, eye, q)) return q;
+        for (MineCand c : cand) {
+            if (mineReachable(mc, eye, c.p())) return c.p();
             if (++tested >= 40) break;
         }
-        return cand.get(0);
+        return strict ? null : cand.get(0).p();
     }
 
     static void storageFail(Minecraft mc, String why) {
@@ -836,6 +857,8 @@ public class ExampleModClient implements ClientModInitializer {
             noTargetTicks = 0;
             fullCooldown = 0;
             mineLootTicks = 0;
+            lootDig = false;
+            lootDigTicks = 0;
             mineBad.clear();
             badObs.clear();
             digPos = null;
@@ -1001,14 +1024,30 @@ public class ExampleModClient implements ClientModInitializer {
             }
         } else {
             mineLootTicks = 0;
+            lootDig = false;
+            lootDigTicks = 0;
         }
 
         // keyingi qazish kerak bo'lgan block
         if (mineTarget != null && (mineBad.contains(mineTarget.asLong()) || !isMineBlock(mc, mineTarget))) {
             mineTarget = null;
         }
+        // gold/iron/diamond qazilayotganda emerald (yoki diamond) paydo bo'lsa, o'shanga o'tamiz
+        if (mineTarget != null && mineTicks > 0 && mineTicks % 20 == 0) {
+            int cur = blockRank(mc, mineTarget);
+            if (cur > 0) {
+                BlockPos better = findMineTarget(mc, cur, true);
+                if (better != null) {
+                    mineTarget = better;
+                    mineTicks = 0;
+                    mineStuck = 0;
+                    digPos = null;
+                    digTicks = 0;
+                }
+            }
+        }
         if (mineTarget == null) {
-            mineTarget = findMineTarget(mc);
+            mineTarget = findMineTarget(mc, 3, false);
             mineTicks = 0;
             mineStuck = 0;
         }
@@ -1080,6 +1119,7 @@ public class ExampleModClient implements ClientModInitializer {
                     else {
                         digPos = hp;
                         digTicks = 0;
+                        mineTicks = 0; // yangi to'siq: oldinga siljiyapmiz, nishon vaqtini qayta boshlaymiz
                     }
                     int limit = (int) Math.min(900, Math.max(60, (1.0f / prog) * 2 + 40));
                     if (digTicks > limit) {
@@ -1134,6 +1174,49 @@ public class ExampleModClient implements ClientModInitializer {
 
         // yerdagi blokka qaramasdan, yon/old/orqa tugmalar bilan yurib olamiz
         if (blind) {
+            // yerdagi blok devor ortida qolgan bo'lsa: unga qarab, yo'ldagi hamma narsani qazib boramiz
+            if (lootDig || mineStuck > 12) {
+                lootDig = true;
+                Vec3 lp = new Vec3(loot.getX(), loot.getY() + 0.25, loot.getZ());
+                double ld = eye.distanceTo(lp);
+                boolean okAim = lookSmooth(mc, lp.x, lp.y, lp.z);
+                if (!okAim) {
+                    mc.options.keyUp.setDown(false);
+                    mc.options.keySprint.setDown(false);
+                    mc.options.keyJump.setDown(false);
+                    return;
+                }
+                if (mc.hitResult instanceof BlockHitResult lb && lb.getType() == HitResult.Type.BLOCK
+                        && lb.getLocation().distanceTo(eye) < ld - 0.3) {
+                    BlockPos q = lb.getBlockPos();
+                    var qs = mc.level.getBlockState(q);
+                    float qp = qs.getDestroyProgress(p, mc.level, q);
+                    if (!q.equals(lootDigPos)) {
+                        lootDigPos = q;
+                        lootDigTicks = 0;
+                    }
+                    lootDigTicks++;
+                    int lim = (int) Math.min(900, Math.max(60, qp > 0f ? (1.0f / qp) * 2 + 40 : 0));
+                    if (qp <= 0f || !qs.getFluidState().isEmpty() || badObs.contains(q.asLong()) || lootDigTicks > lim) {
+                        badObs.add(q.asLong());
+                        ignored.add(loot.getId());
+                        lootDig = false;
+                        lootDigTicks = 0;
+                        mineStuck = 0;
+                        return;
+                    }
+                    if (mc.gameMode.continueDestroyBlock(q, lb.getDirection())) {
+                        p.swing(InteractionHand.MAIN_HAND);
+                    }
+                    mc.options.keyUp.setDown(false);
+                    mc.options.keySprint.setDown(false);
+                    mc.options.keyJump.setDown(false);
+                    return;
+                }
+                lootDig = false; // yo'l ochiq: yurib borib olamiz
+                lootDigTicks = 0;
+                mineStuck = 0;
+            }
             double ldx = loot.getX() - p.getX();
             double ldz = loot.getZ() - p.getZ();
             if (Math.sqrt(ldx * ldx + ldz * ldz) > 0.6) {
@@ -1678,7 +1761,7 @@ public class ExampleModClient implements ClientModInitializer {
 
     // Yerda yotgan rudalar / itemlar (zanjirga tegishli), yaqin bo'lsa
     static ItemEntity findLoot(Minecraft mc) {
-        AABB box = mc.player.getBoundingBox().inflate(7.0, 3.0, 7.0);
+        AABB box = mc.player.getBoundingBox().inflate(9.0, 4.0, 9.0);
         List<ItemEntity> list = mc.level.getEntitiesOfClass(ItemEntity.class, box);
         ItemEntity best = null;
         double bd = 1e9;
