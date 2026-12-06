@@ -309,6 +309,8 @@ public class ExampleModClient implements ClientModInitializer {
     static final boolean[] MINER_ON = {true, true, true, true, true}; // har bir komandani yoqish/o'chirish
     static boolean minerWithPeople = false; // "Odam bilan": warpda odam bo'lsa keyingisiga o'tadi
     static boolean minerAuto = true;        // block tugasa o'zi mine'ga boradi
+    static boolean mineHere = false;        // "Mine qil": warpga tp qilmasdan, turgan joyida mine qiladi
+    static boolean vipMine = false;         // VIP rejim: emerald/diamond ustuvorligi yo'q, eng yaqin blok qaziladi
     static int smode = SM_BLOCKS, mst = 0, mtick = 0, warpIdx = 0, depKeep = 0, depMenuId = -1, depMoved = 0;
     static int mineTicks = 0, noTargetTicks = 0, fullCooldown = 0, junkMineTick = 0, mineLootTicks = 0, mineStuck = 0;
     static boolean mineDone = false;
@@ -396,6 +398,7 @@ public class ExampleModClient implements ClientModInitializer {
             l.add("odam=" + (minerWithPeople ? "1" : "0"));
             l.add("auto=" + (minerAuto ? "1" : "0"));
             l.add("inv=" + (invOn ? "1" : "0"));
+            l.add("vip=" + (vipMine ? "1" : "0"));
             Files.write(minerFile(), l, StandardCharsets.UTF_8);
         } catch (IOException e) {
             // saqlab bo'lmadi: xotirada qoladi
@@ -417,6 +420,7 @@ public class ExampleModClient implements ClientModInitializer {
                 } else if (line.startsWith("odam=")) minerWithPeople = line.endsWith("1");
                 else if (line.startsWith("auto=")) minerAuto = line.endsWith("1");
                 else if (line.startsWith("inv=")) invOn = line.endsWith("1");
+                else if (line.startsWith("vip=")) vipMine = line.endsWith("1");
                 else if (ci < MINER_CMDS.length) MINER_CMDS[ci++] = line;
             }
         } catch (IOException e) {
@@ -488,7 +492,7 @@ public class ExampleModClient implements ClientModInitializer {
         lastY = y;
         lastZ = z;
         lastPosSet = true;
-        double[] c = coordOf(warpIdx);
+        double[] c = mineHere ? null : coordOf(warpIdx);
         if (c != null) {
             double d = Math.sqrt((x - c[0]) * (x - c[0]) + (z - c[2]) * (z - c[2]));
             if (d > MINE_RADIUS) {
@@ -546,7 +550,15 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     // Qazish ketma-ketligi: 0 = emerald, 1 = diamond, 2 = gold va iron
+    // VIP mine: tugma yoqilgan bo'lsa yoki hozirgi warp komandasida "vip" bo'lsa
+    static boolean isVipMine() {
+        if (vipMine) return true;
+        return !mineHere && warpIdx >= 0 && warpIdx < MINER_CMDS.length
+                && cleanCmd(MINER_CMDS[warpIdx]).toLowerCase().contains("vip");
+    }
+
     static int blockRank(Minecraft mc, BlockPos p) {
+        if (isVipMine()) return 0; // VIP: hammasi teng, eng yaqini qaziladi
         var bs = mc.level.getBlockState(p);
         if (bs.is(Blocks.EMERALD_BLOCK)) return 0;
         if (bs.is(Blocks.DIAMOND_BLOCK)) return 1;
@@ -615,9 +627,41 @@ public class ExampleModClient implements ClientModInitializer {
         digTicks = 0;
     }
 
+    static void enterMine(Minecraft mc) {
+        msg("Auto mine yoqildi");
+        mst = MS_MINE;
+        mtick = 0;
+        mineTarget = null;
+        mineDone = false;
+        noTargetTicks = 0;
+        fullCooldown = 0;
+        mineLootTicks = 0;
+        lootDig = false;
+        lootDigTicks = 0;
+        mineBad.clear();
+        badObs.clear();
+        digPos = null;
+        digTicks = 0;
+        ignored.clear();
+    }
+
+    // "Mine qil": hech qayerga tp qilmaydi, qaysi mine'da turgan bo'lsangiz shu yerda mine qiladi
+    static void startMineHere() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null) return;
+        ignored.clear();
+        shChestTried.clear();
+        curLoc = -1;
+        running = true;
+        mineHere = true;
+        msg("Mine qil (warpsiz): YONDI" + (isVipMine() ? " [VIP]" : ""));
+        beginMiner(mc);
+    }
+
     static void startMinerOnly() {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null) return;
+        mineHere = false;
         ignored.clear();
         shChestTried.clear();
         curLoc = -1;
@@ -817,7 +861,8 @@ public class ExampleModClient implements ClientModInitializer {
         if (mst != MS_MINE) { lastPosSet = false; PREV_DIST.clear(); }
         if (mst == MS_PICK) {
             if (findPickSlot(mc) >= 0) {
-                beginWarp(mc, 0);
+                if (mineHere) enterMine(mc);
+                else beginWarp(mc, 0);
                 return;
             }
             smode = SM_PICK;
@@ -849,27 +894,13 @@ public class ExampleModClient implements ClientModInitializer {
                 }
                 return;
             }
-            msg("Auto mine yoqildi");
-            mst = MS_MINE;
-            mtick = 0;
-            mineTarget = null;
-            mineDone = false;
-            noTargetTicks = 0;
-            fullCooldown = 0;
-            mineLootTicks = 0;
-            lootDig = false;
-            lootDigTicks = 0;
-            mineBad.clear();
-            badObs.clear();
-            digPos = null;
-            digTicks = 0;
-            ignored.clear();
+            enterMine(mc);
             return;
         }
         if (mst == MS_MINE) {
             if (checkTeleport(mc)) return;
             if (checkNearTeleport(mc)) return;
-            if (minerWithPeople && playersWithin(mc, PEOPLE_MINE_DIST)) {
+            if (!mineHere && minerWithPeople && playersWithin(mc, PEOPLE_MINE_DIST)) {
                 int nx = nextWarp(warpIdx + 1);
                 if (nx < 0) {
                     stop("hamma warpda odam bor");
@@ -896,7 +927,10 @@ public class ExampleModClient implements ClientModInitializer {
                 depKeep = 0;
                 return;
             }
-            if (mtick > 100) spawnTrip(mc); // team echest ochilmadi: enderchest yo'liga o'tamiz
+            if (mtick > 100) {
+                if (mineHere) stop("team echest ochilmadi");
+                else spawnTrip(mc); // team echest ochilmadi: enderchest yo'liga o'tamiz
+            }
             return;
         }
         if (mst == MS_TEAM_DEP) {
@@ -912,6 +946,8 @@ public class ExampleModClient implements ClientModInitializer {
                 mst = MS_MINE; // hammasi joylandi: mine davom etadi
                 mtick = 0;
                 mineTarget = null;
+            } else if (mineHere) {
+                stop(mineDone ? "Bu yerda blok qolmadi" : "team echest to'ldi"); // warpsiz rejimda sayohat yo'q
             } else {
                 spawnTrip(mc); // team echest to'ldi yoki mine tugadi
             }
@@ -1849,6 +1885,7 @@ public class ExampleModClient implements ClientModInitializer {
     static void start() {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null) return;
+        mineHere = false;
         if (!coordsSet()) {
             msg("Avval menyuda 3 ta vileger koordinatasini kiriting");
             return;
@@ -1873,6 +1910,7 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     static void stop(String why) {
+        mineHere = false;
         smode = SM_BLOCKS;
         mineTarget = null;
         flyPhase = 0;
@@ -3024,24 +3062,36 @@ public class ExampleModClient implements ClientModInitializer {
                 }
                 int ty = 32 + 5 * 24 + 2;
                 this.addRenderableWidget(Button.builder(
-                        Component.literal("Odam bilan: " + (minerWithPeople ? "ON" : "OFF")), btn -> {
+                        Component.literal("Odam: " + (minerWithPeople ? "ON" : "OFF")), btn -> {
                             saveBoxes();
                             minerWithPeople = !minerWithPeople;
                             saveMiner();
                             this.rebuildWidgets();
-                        }).bounds(cx - 130, ty, 128, 20).build());
+                        }).bounds(cx - 130, ty, 84, 20).build());
                 this.addRenderableWidget(Button.builder(
-                        Component.literal("Auto mine: " + (minerAuto ? "ON" : "OFF")), btn -> {
+                        Component.literal("Auto: " + (minerAuto ? "ON" : "OFF")), btn -> {
                             saveBoxes();
                             minerAuto = !minerAuto;
                             saveMiner();
                             this.rebuildWidgets();
-                        }).bounds(cx + 2, ty, 128, 20).build());
+                        }).bounds(cx - 42, ty, 84, 20).build());
+                this.addRenderableWidget(Button.builder(
+                        Component.literal("VIP: " + (vipMine ? "ON" : "OFF")), btn -> {
+                            saveBoxes();
+                            vipMine = !vipMine;
+                            saveMiner();
+                            this.rebuildWidgets();
+                        }).bounds(cx + 46, ty, 84, 20).build());
                 this.addRenderableWidget(Button.builder(Component.literal("Faqat mine (sinash)"), btn -> {
                     saveBoxes();
                     Minecraft.getInstance().setScreen(null);
                     startMinerOnly();
-                }).bounds(cx - 130, ty + 24, 260, 20).build());
+                }).bounds(cx - 130, ty + 24, 128, 20).build());
+                this.addRenderableWidget(Button.builder(Component.literal("Mine qil (warpsiz)"), btn -> {
+                    saveBoxes();
+                    Minecraft.getInstance().setScreen(null);
+                    startMineHere();
+                }).bounds(cx + 2, ty + 24, 128, 20).build());
                 by = ty + 50;
             } else {
                 bailBox = new EditBox(this.font, cx - 130, 30, 260, 20, Component.literal("bail"));
