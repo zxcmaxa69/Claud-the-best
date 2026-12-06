@@ -1,6 +1,18 @@
 package com.example.client;
 
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+import net.minecraft.client.DeltaTracker;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.resources.Identifier;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.level.block.Block;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -15,7 +27,6 @@ import net.minecraft.client.gui.screens.inventory.MerchantScreen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.util.Mth;
@@ -285,7 +296,7 @@ public class ExampleModClient implements ClientModInitializer {
     static final int MS_PICK = 0, MS_WARP_WAIT = 1, MS_CHECK = 2, MS_MINE = 3,
             MS_TEAM_CMD = 4, MS_TEAM_DEP = 5, MS_SPAWN_WAIT = 6;
     static final int WARP_WAIT = 140;   // 7 soniya (warp)
-    static final int SPAWN_WAIT = 100;  // 5 soniya (/spawn)
+    static final int SPAWN_WAIT = 140;  // 7 soniya (/spawn)
     static final int KEEP_STACKS = 2;   // enderchestga qo'yganda inventarda qoladigan block stak soni
     static final Item[] PICKS = {Items.NETHERITE_PICKAXE, Items.DIAMOND_PICKAXE, Items.IRON_PICKAXE};
     static final String[] MINER_CMDS = {"/warp vip", "/warp pro", "/warp mvp", "/warp elite", "/warp immortal"};
@@ -297,6 +308,7 @@ public class ExampleModClient implements ClientModInitializer {
     static final int MINE_BOX_Z = 15;  // uzunlik 30 blok (markazdan +-15)
     static final int MINE_BOX_Y = 7;   // balandlik 15 blok (markazdan +-7)
     static final double MINE_RADIUS = 150.0; // mine paytida koordinatadan shuncha uzoqlashsa teleport deb hisoblanadi
+    static final double REGEN_LIFT_MAX = 12.0; // mine yangilanganda server shuncha blokkacha tepaga chiqaradi (teleport emas)
     static final double JUMP_DIST = 5.0;     // bir tickda shuncha blokdan ko'p siljish = teleport
     static final double NEAR_TP_DIST = 5.0;  // boshqa o'yinchi shu masofa ichiga birdan paydo bo'lsa = teleport
     static final double NEAR_TP_JUMP = 8.0;  // oldingi tickdagi masofa shundan katta bo'lsa (yoki yo'q edi) = sakrash
@@ -310,6 +322,10 @@ public class ExampleModClient implements ClientModInitializer {
     static boolean minerWithPeople = false; // "Odam bilan": warpda odam bo'lsa keyingisiga o'tadi
     static boolean minerAuto = true;        // block tugasa o'zi mine'ga boradi
     static boolean mineHere = false;        // "Mine qil": warpga tp qilmasdan, turgan joyida mine qiladi
+    static boolean mineHereHop = false;     // "butunlay": odam kelsa boshqa warp mine'ga o'tadi (Odam bilan yoqiq bo'lsa)
+    static int customRuns = -1;             // maxsus bloklar bilan nechta mine'ga tushish qoldi (-1 = cheksiz)
+    static int mineHereWarp = -1;           // turgan mine qaysi warp ekani (koordinata bo'yicha topiladi), -1 = noma'lum
+    static List<Block> customMine = null;   // /chainedmaxa bilan berilgan bloklar (null = standart 4 ta)
     static boolean vipMine = false;         // VIP rejim: emerald/diamond ustuvorligi yo'q, eng yaqin blok qaziladi
     static int smode = SM_BLOCKS, mst = 0, mtick = 0, warpIdx = 0, depKeep = 0, depMenuId = -1, depMoved = 0;
     static int mineTicks = 0, noTargetTicks = 0, fullCooldown = 0, junkMineTick = 0, mineLootTicks = 0, mineStuck = 0;
@@ -482,10 +498,26 @@ public class ExampleModClient implements ClientModInitializer {
         double z = mc.player.getZ();
         if (lastPosSet) {
             // balandlik ham hisobga olinadi (yiqilish bir tickda ~4 blokdan oshmaydi)
-            double d = Math.sqrt((x - lastX) * (x - lastX) + (y - lastY) * (y - lastY) + (z - lastZ) * (z - lastZ));
-            if (d > JUMP_DIST) {
+            double dx0 = x - lastX;
+            double dy0 = y - lastY;
+            double dz0 = z - lastZ;
+            double d = Math.sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
+            // mine yangilanganda server o'yinchini tepaga chiqaradi: joyida turib faqat yuqoriga siljish
+            boolean regenLift = Math.sqrt(dx0 * dx0 + dz0 * dz0) <= 3.0 && dy0 > 0 && dy0 <= REGEN_LIFT_MAX;
+            if (d > JUMP_DIST && !regenLift) {
                 bailOut(mc, "kutilmagan teleport");
                 return true;
+            }
+            if (d > JUMP_DIST) { // regen: eski belgilarni tozalab, yangi bloklarni qaytadan qidiramiz
+                msg("Mine yangilandi, tepaga chiqarildi");
+                mineBad.clear();
+                badObs.clear();
+                ignored.clear();
+                mineTarget = null;
+                mineDone = false;
+                noTargetTicks = 0;
+                digPos = null;
+                digTicks = 0;
             }
         }
         lastX = x;
@@ -535,8 +567,15 @@ public class ExampleModClient implements ClientModInitializer {
 
     static boolean isMineBlock(Minecraft mc, BlockPos p) {
         var bs = mc.level.getBlockState(p);
+        if (customMine != null) return customMine.contains(bs.getBlock());
         return bs.is(Blocks.DIAMOND_BLOCK) || bs.is(Blocks.EMERALD_BLOCK)
                 || bs.is(Blocks.GOLD_BLOCK) || bs.is(Blocks.IRON_BLOCK);
+    }
+
+    // Mine devori: shisha va barrier. Ular sindirilmaydi va ulardan narida mine emas.
+    static boolean isWall(net.minecraft.world.level.block.state.BlockState bs) {
+        String path = BuiltInRegistries.BLOCK.getKey(bs.getBlock()).getPath();
+        return path.contains("glass") || path.equals("barrier");
     }
 
     // Nishongacha to'g'ri chiziqda sindirib bo'lmaydigan to'siq yo'qmi?
@@ -546,6 +585,7 @@ public class ExampleModClient implements ClientModInitializer {
                 net.minecraft.world.level.ClipContext.Fluid.NONE, mc.player));
         if (r.getType() != HitResult.Type.BLOCK) return true;
         BlockPos hp = r.getBlockPos();
+        if (isWall(mc.level.getBlockState(hp))) return false; // devor ortidagi blok mine'ga kirmaydi
         return hp.equals(target) || !badObs.contains(hp.asLong());
     }
 
@@ -553,13 +593,18 @@ public class ExampleModClient implements ClientModInitializer {
     // VIP mine: tugma yoqilgan bo'lsa yoki hozirgi warp komandasida "vip" bo'lsa
     static boolean isVipMine() {
         if (vipMine) return true;
-        return !mineHere && warpIdx >= 0 && warpIdx < MINER_CMDS.length
-                && cleanCmd(MINER_CMDS[warpIdx]).toLowerCase().contains("vip");
+        int wi = mineHere ? mineHereWarp : warpIdx;
+        return wi >= 0 && wi < MINER_CMDS.length
+                && cleanCmd(MINER_CMDS[wi]).toLowerCase().contains("vip");
     }
 
     static int blockRank(Minecraft mc, BlockPos p) {
         if (isVipMine()) return 0; // VIP: hammasi teng, eng yaqini qaziladi
         var bs = mc.level.getBlockState(p);
+        if (customMine != null) { // komandada birinchi yozilgan blok ustuvor
+            int idx = customMine.indexOf(bs.getBlock());
+            return idx < 0 ? 2 : Math.min(idx, 2);
+        }
         if (bs.is(Blocks.EMERALD_BLOCK)) return 0;
         if (bs.is(Blocks.DIAMOND_BLOCK)) return 1;
         return 2;
@@ -629,6 +674,8 @@ public class ExampleModClient implements ClientModInitializer {
 
     static void enterMine(Minecraft mc) {
         msg("Auto mine yoqildi");
+        lastPosSet = false;
+        PREV_DIST.clear();
         mst = MS_MINE;
         mtick = 0;
         mineTarget = null;
@@ -654,7 +701,36 @@ public class ExampleModClient implements ClientModInitializer {
         curLoc = -1;
         running = true;
         mineHere = true;
-        msg("Mine qil (warpsiz): YONDI" + (isVipMine() ? " [VIP]" : ""));
+        // qaysi mine'da turganimizni warp koordinatalari bo'yicha aniqlaymiz (omborga borib qaytish uchun)
+        mineHereWarp = -1;
+        double bestD = 1e18;
+        for (int i = 0; i < MINER_CMDS.length; i++) {
+            double[] c = coordOf(i);
+            if (c == null || cleanCmd(MINER_CMDS[i]).isEmpty()) continue;
+            double dd = Math.sqrt((mc.player.getX() - c[0]) * (mc.player.getX() - c[0])
+                    + (mc.player.getZ() - c[2]) * (mc.player.getZ() - c[2]));
+            if (dd <= ARRIVE_TOL && dd < bestD) {
+                bestD = dd;
+                mineHereWarp = i;
+            }
+        }
+        msg("Mine qil (warpsiz): YONDI" + (isVipMine() ? " [VIP]" : "")
+                + (mineHereWarp >= 0 ? " [" + cleanCmd(MINER_CMDS[mineHereWarp]) + "]" : ""));
+        beginMiner(mc);
+    }
+
+    // /chainedmaxa birmarta|beshmarta ...: mine'ga tushib maxsus bloklarni qazadi, keyin odatdagi zanjir (trade, mine)
+    static void startChainMine(int runs) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null) return;
+        ignored.clear();
+        shChestTried.clear();
+        curLoc = -1;
+        running = true;
+        mineHere = false;
+        mineHereHop = false;
+        customRuns = runs;
+        msg("Zanjir: " + runs + " marta mine (maxsus bloklar), keyin o'zimiznikidek");
         beginMiner(mc);
     }
 
@@ -685,6 +761,7 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
         warpIdx = idx;
+        if (mineHere) mineHereWarp = idx;
         state = ST_MINER;
         mst = MS_WARP_WAIT;
         mtick = 0;
@@ -697,7 +774,7 @@ public class ExampleModClient implements ClientModInitializer {
         stopKeys(mc);
         mst = MS_SPAWN_WAIT;
         mtick = 0;
-        msg("/spawn (5 soniya kutiladi)");
+        msg("/spawn (7 soniya kutiladi)");
         mc.getConnection().sendCommand("spawn");
     }
 
@@ -858,7 +935,10 @@ public class ExampleModClient implements ClientModInitializer {
 
     static void tickMiner(Minecraft mc) {
         mtick++;
-        if (mst != MS_MINE) { lastPosSet = false; PREV_DIST.clear(); }
+        if (mst != MS_MINE && !mineHere) { lastPosSet = false; PREV_DIST.clear(); }
+        if (mineHere && (mst == MS_TEAM_CMD || mst == MS_TEAM_DEP)) { // warpsiz rejim: team echest paytida ham teleportni kuzatamiz
+            if (checkTeleport(mc) || checkNearTeleport(mc)) return;
+        }
         if (mst == MS_PICK) {
             if (findPickSlot(mc) >= 0) {
                 if (mineHere) enterMine(mc);
@@ -884,7 +964,7 @@ public class ExampleModClient implements ClientModInitializer {
                     return;
                 }
             }
-            if (minerWithPeople && playersNear(mc)) {
+            if ((!mineHere || mineHereHop) && minerWithPeople && playersNear(mc)) {
                 int nx = nextWarp(warpIdx + 1);
                 if (nx < 0) {
                     stop("hamma warpda odam bor");
@@ -900,8 +980,8 @@ public class ExampleModClient implements ClientModInitializer {
         if (mst == MS_MINE) {
             if (checkTeleport(mc)) return;
             if (checkNearTeleport(mc)) return;
-            if (!mineHere && minerWithPeople && playersWithin(mc, PEOPLE_MINE_DIST)) {
-                int nx = nextWarp(warpIdx + 1);
+            if ((!mineHere || mineHereHop) && minerWithPeople && playersWithin(mc, PEOPLE_MINE_DIST)) {
+                int nx = nextWarp((mineHere ? mineHereWarp : warpIdx) + 1);
                 if (nx < 0) {
                     stop("hamma warpda odam bor");
                 } else {
@@ -927,10 +1007,7 @@ public class ExampleModClient implements ClientModInitializer {
                 depKeep = 0;
                 return;
             }
-            if (mtick > 100) {
-                if (mineHere) stop("team echest ochilmadi");
-                else spawnTrip(mc); // team echest ochilmadi: enderchest yo'liga o'tamiz
-            }
+            if (mtick > 100) spawnTrip(mc); // team echest ochilmadi: enderchest yo'liga o'tamiz
             return;
         }
         if (mst == MS_TEAM_DEP) {
@@ -946,8 +1023,8 @@ public class ExampleModClient implements ClientModInitializer {
                 mst = MS_MINE; // hammasi joylandi: mine davom etadi
                 mtick = 0;
                 mineTarget = null;
-            } else if (mineHere) {
-                stop(mineDone ? "Bu yerda blok qolmadi" : "team echest to'ldi"); // warpsiz rejimda sayohat yo'q
+            } else if (mineHere && mineDone) {
+                stop("Bu yerda blok qolmadi");
             } else {
                 spawnTrip(mc); // team echest to'ldi yoki mine tugadi
             }
@@ -965,7 +1042,20 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     // Odamga o'xshab silliq qarash: uzoq burchakda tez, yaqinlashganda sekinlashadi
+    static double jitX = 0, jitY = 0, jitZ = 0;
+    static int jitTick = 0;
+
     static boolean lookSmooth(Minecraft mc, double x, double y, double z) {
+        // odamdek: nishon nuqtasi blok ichida sal siljib turadi (har 1-2 soniyada)
+        if (--jitTick <= 0) {
+            jitTick = 25 + (int) (Math.random() * 25);
+            jitX = (Math.random() - 0.5) * 0.4;
+            jitY = (Math.random() - 0.5) * 0.4;
+            jitZ = (Math.random() - 0.5) * 0.4;
+        }
+        x += jitX;
+        y += jitY;
+        z += jitZ;
         Vec3 eye = mc.player.getEyePosition();
         double dx = x - eye.x;
         double dy = y - eye.y;
@@ -975,8 +1065,8 @@ public class ExampleModClient implements ClientModInitializer {
         float tp = (float) (-Math.toDegrees(Math.atan2(dy, hd)));
         float dyaw = Mth.wrapDegrees(ty - mc.player.getYRot());
         float dp = tp - mc.player.getXRot();
-        float sy = Math.max(1.5f, Math.min(26f, Math.abs(dyaw) * 0.45f));
-        float sp = Math.max(1.5f, Math.min(16f, Math.abs(dp) * 0.45f));
+        float sy = Math.max(1.2f, Math.min(20f, Math.abs(dyaw) * 0.36f));
+        float sp = Math.max(1.2f, Math.min(13f, Math.abs(dp) * 0.36f));
         mc.player.setYRot(mc.player.getYRot() + Math.signum(dyaw) * Math.min(Math.abs(dyaw), sy));
         mc.player.setXRot(mc.player.getXRot() + Math.signum(dp) * Math.min(Math.abs(dp), sp));
         return Math.abs(dyaw) < 2.5f && Math.abs(dp) < 2.5f;
@@ -1007,7 +1097,7 @@ public class ExampleModClient implements ClientModInitializer {
                 BlockPos q = BlockPos.containing(p.getX() + vx * dd, p.getY() + dy, p.getZ() + vz * dd);
                 var st = mc.level.getBlockState(q);
                 if (!st.getCollisionShape(mc.level, q).isEmpty() && st.getDestroySpeed(mc.level, q) >= 0
-                        && st.getFluidState().isEmpty()) {
+                        && st.getFluidState().isEmpty() && !isWall(st)) {
                     return q;
                 }
             }
@@ -1111,10 +1201,17 @@ public class ExampleModClient implements ClientModInitializer {
         double gx;
         double gy;
         double gz;
+        boolean blindAim = loot != null && mineTarget != null; // yerdagi blok bor: unga qarab boramiz
         if (lootOnly) {
             gx = loot.getX();
             gy = p.getEyeY();
             gz = loot.getZ();
+        } else if (blindAim) {
+            gx = loot.getX();
+            gz = loot.getZ();
+            double hdl = Math.sqrt((gx - p.getX()) * (gx - p.getX()) + (gz - p.getZ()) * (gz - p.getZ()));
+            if (lootDig || mineStuck > 12) gy = loot.getY() + 0.25;
+            else gy = Math.max(loot.getY() + 0.1, p.getEyeY() - 0.45 * hdl); // pastga ko'p egilmaymiz
         } else {
             gx = mineTarget.getX() + 0.5;
             gy = mineTarget.getY() + 0.5;
@@ -1135,13 +1232,13 @@ public class ExampleModClient implements ClientModInitializer {
         else if (mineStuck > 0) mineStuck--;
 
         // nishon ostidagi blokni qazish (maqsad yoki yo'ldagi to'siq)
-        if (mc.hitResult instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) {
+        if (!blindAim && mc.hitResult instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) {
             BlockPos hp = bhr.getBlockPos();
             boolean isTarget = !lootOnly && hp.equals(mineTarget);
             var hs = mc.level.getBlockState(hp);
             float prog = hs.getDestroyProgress(p, mc.level, hp); // bir tickdagi sinish ulushi
             boolean unbreakable = hs.getDestroySpeed(mc.level, hp) < 0 || !hs.getFluidState().isEmpty()
-                    || prog <= 0f || badObs.contains(hp.asLong());
+                    || prog <= 0f || badObs.contains(hp.asLong()) || isWall(hs);
             if (!isTarget && unbreakable) {
                 badObs.add(hp.asLong());
                 if (!lootOnly) {
@@ -1215,7 +1312,7 @@ public class ExampleModClient implements ClientModInitializer {
                 lootDig = true;
                 Vec3 lp = new Vec3(loot.getX(), loot.getY() + 0.25, loot.getZ());
                 double ld = eye.distanceTo(lp);
-                boolean okAim = lookSmooth(mc, lp.x, lp.y, lp.z);
+                boolean okAim = aimed; // yuqorida allaqachon yerdagi blokka qaratilgan
                 if (!okAim) {
                     mc.options.keyUp.setDown(false);
                     mc.options.keySprint.setDown(false);
@@ -1233,7 +1330,7 @@ public class ExampleModClient implements ClientModInitializer {
                     }
                     lootDigTicks++;
                     int lim = (int) Math.min(900, Math.max(60, qp > 0f ? (1.0f / qp) * 2 + 40 : 0));
-                    if (qp <= 0f || !qs.getFluidState().isEmpty() || badObs.contains(q.asLong()) || lootDigTicks > lim) {
+                    if (qp <= 0f || !qs.getFluidState().isEmpty() || badObs.contains(q.asLong()) || isWall(qs) || lootDigTicks > lim) {
                         badObs.add(q.asLong());
                         ignored.add(loot.getId());
                         lootDig = false;
@@ -1257,11 +1354,11 @@ public class ExampleModClient implements ClientModInitializer {
             double ldz = loot.getZ() - p.getZ();
             if (Math.sqrt(ldx * ldx + ldz * ldz) > 0.6) {
                 float rel = Mth.wrapDegrees((float) (Math.toDegrees(Math.atan2(ldz, ldx)) - 90.0) - p.getYRot());
-                boolean fw = Math.abs(rel) < 67.5f;
+                boolean fw = Math.abs(rel) < 50f; // yurish tomoniga qarab, faqat oldinga boramiz
                 mc.options.keyUp.setDown(fw);
-                mc.options.keyDown.setDown(Math.abs(rel) > 112.5f);
-                mc.options.keyRight.setDown(rel > 22.5f && rel < 157.5f);
-                mc.options.keyLeft.setDown(rel < -22.5f && rel > -157.5f);
+                mc.options.keyDown.setDown(false);
+                mc.options.keyRight.setDown(false);
+                mc.options.keyLeft.setDown(false);
                 mc.options.keySprint.setDown(false);
                 mc.options.keyJump.setDown(fw && p.horizontalCollision && p.onGround() && needStepUp(mc));
                 if (mineStuck > 25) {
@@ -1609,9 +1706,42 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     // ---------- yordamchi ----------
+    // Xabarlar chatga emas, ekran o'rtasida, nishonning tagida chiqadi (oxirgi 3 tasi, 4 soniya)
+    static final List<String> HUD_TEXT = new ArrayList<>();
+    static final List<Long> HUD_UNTIL = new ArrayList<>();
+    static final int HUD_MAX = 3;
+    static final long HUD_MS = 4000;
+
     static void msg(String s) {
+        long now = System.currentTimeMillis();
+        synchronized (HUD_TEXT) {
+            HUD_TEXT.add(s);
+            HUD_UNTIL.add(now + HUD_MS);
+            while (HUD_TEXT.size() > HUD_MAX) {
+                HUD_TEXT.remove(0);
+                HUD_UNTIL.remove(0);
+            }
+        }
+    }
+
+    static void renderHud(GuiGraphics graphics, DeltaTracker tracker) {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player != null) mc.player.displayClientMessage(Component.literal(s), true); // ortada
+        if (mc.font == null) return;
+        long now = System.currentTimeMillis();
+        int cx = graphics.guiWidth() / 2;
+        int y = graphics.guiHeight() / 2 + 14; // nishonning tagida
+        synchronized (HUD_TEXT) {
+            while (!HUD_UNTIL.isEmpty() && HUD_UNTIL.get(0) < now) {
+                HUD_TEXT.remove(0);
+                HUD_UNTIL.remove(0);
+            }
+            int maxW = graphics.guiWidth() - 16;
+            for (int i = 0; i < HUD_TEXT.size(); i++) {
+                String t = HUD_TEXT.get(i);
+                while (t.length() > 3 && mc.font.width(t) > maxW) t = t.substring(0, t.length() - 1);
+                graphics.drawCenteredString(mc.font, t, cx, y + i * 11, 0xFFFFFFFF);
+            }
+        }
     }
 
     static void stopKeys(Minecraft mc) {
@@ -1911,6 +2041,9 @@ public class ExampleModClient implements ClientModInitializer {
 
     static void stop(String why) {
         mineHere = false;
+        mineHereHop = false;
+        customRuns = -1;
+        customMine = null;
         smode = SM_BLOCKS;
         mineTarget = null;
         flyPhase = 0;
@@ -1996,6 +2129,28 @@ public class ExampleModClient implements ClientModInitializer {
         }
         if (smode == SM_DEPOSIT) {
             smode = SM_BLOCKS;
+            if (mineHere) { // warpsiz mine: bloklar joylandi, mine'ga qaytamiz
+                if (mineHereWarp >= 0) {
+                    warpIdx = mineHereWarp;
+                    state = ST_MINER;
+                    mst = MS_WARP_WAIT;
+                    mtick = 0;
+                    String wcmd = cleanCmd(MINER_CMDS[mineHereWarp]);
+                    msg("Mine'ga qaytilmoqda: /" + wcmd + " (7 soniya kutiladi)");
+                    mc.getConnection().sendCommand(wcmd);
+                } else {
+                    stop("Bloklar omborga joylandi. Mine'ga o'zingiz qayting (warp koordinatasi kiritilmagan)");
+                }
+                return;
+            }
+            if (customRuns > 0) { // maxsus bloklar bilan bitta mine'ga tushish tugadi
+                customRuns--;
+                if (customRuns == 0) {
+                    customRuns = -1;
+                    customMine = null;
+                    msg("Maxsus mine tugadi: endi o'zimiznikidek davom etadi");
+                }
+            }
             int f = pickNext(mc, -1);
             if (f >= 0) goTo(mc, f);
             else noWork(mc);
@@ -2823,6 +2978,95 @@ public class ExampleModClient implements ClientModInitializer {
         ClientReceiveMessageEvents.CHAT.register((message, signed, sender, params, ts) ->
                 CHAT_QUEUE.add(message.getString()));
         ClientTickEvents.END_CLIENT_TICK.register(mc -> tick(mc));
+        HudElementRegistry.attachElementBefore(VanillaHudElements.CHAT,
+                Identifier.fromNamespaceAndPath("autotrade", "messages"), ExampleModClient::renderHud);
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                dispatcher.register(ClientCommandManager.literal("chainedmaxa")
+                        .executes(ctx -> {
+                            customMine = null;
+                            startMineHere();
+                            return 1;
+                        })
+                        .then(ClientCommandManager.argument("bloklar", StringArgumentType.greedyString())
+                                .suggests((ctx, builder) -> suggestBlocks(builder))
+                                .executes(ctx -> {
+                                    runMineCommand(StringArgumentType.getString(ctx, "bloklar"));
+                                    return 1;
+                                }))));
+    }
+
+    // Tab bosilganda blok nomlarini ko'rsatadi (oxirgi yozilayotgan so'z bo'yicha)
+    static java.util.concurrent.CompletableFuture<Suggestions> suggestBlocks(SuggestionsBuilder builder) {
+        String rem = builder.getRemaining();
+        int sp = rem.lastIndexOf(' ');
+        String prefix = rem.substring(sp + 1).toLowerCase();
+        SuggestionsBuilder b = builder.createOffset(builder.getStart() + sp + 1);
+        for (String w : new String[]{"butunlay", "birmarta", "beshmarta"}) {
+            if (w.startsWith(prefix)) b.suggest(w);
+        }
+        for (var id : BuiltInRegistries.BLOCK.keySet()) {
+            String full = id.toString();
+            String shortName = id.getNamespace().equals("minecraft") ? id.getPath() : full;
+            if (shortName.startsWith(prefix) || full.startsWith(prefix)) b.suggest(shortName);
+        }
+        return b.buildFuture();
+    }
+
+    // Rejim so'zi: butunlay = cheksiz, birmarta/ikkimarta/.../beshmarta = shuncha marta mine'ga tushish
+    static int modeRuns(String w) {
+        switch (w) {
+            case "butunlay": return 0;
+            case "birmarta": return 1;
+            case "ikkimarta": return 2;
+            case "uchmarta": return 3;
+            case "tortmarta": return 4;
+            case "beshmarta": return 5;
+            default: return -1;
+        }
+    }
+
+    // /chainedmaxa [butunlay|birmarta|beshmarta] diamond_block emerald_block
+    static void runMineCommand(String text) {
+        List<Block> list = new ArrayList<>();
+        int runs = -1; // -1 = rejim yozilmagan
+        for (String t : text.trim().split("\\s+")) {
+            if (t.isEmpty()) continue;
+            int mr = modeRuns(t.toLowerCase());
+            if (mr >= 0) {
+                runs = mr;
+                continue;
+            }
+            String want = t.toLowerCase().contains(":") ? t.toLowerCase() : "minecraft:" + t.toLowerCase();
+            Block found = null;
+            for (var id : BuiltInRegistries.BLOCK.keySet()) {
+                if (id.toString().equals(want)) {
+                    found = BuiltInRegistries.BLOCK.getValue(id);
+                    break;
+                }
+            }
+            if (found == null) {
+                msg("Noma'lum blok: " + t);
+                return;
+            }
+            if (!list.contains(found)) list.add(found);
+        }
+        if (list.isEmpty() && runs < 0) {
+            msg("Blok nomini yozing: /chainedmaxa [butunlay|birmarta|beshmarta] diamond_block emerald_block");
+            return;
+        }
+        customMine = list.isEmpty() ? null : list;
+        if (runs >= 1) { // birmarta, beshmarta...: zanjir, keyin o'zimiznikidek
+            if (!coordsSet()) {
+                customMine = null;
+                msg("Avval menyuda 3 ta vileger koordinatasini kiriting");
+                return;
+            }
+            startChainMine(runs);
+            return;
+        }
+        mineHereHop = runs == 0; // butunlay: odam kelsa boshqa mine'ga o'tadi
+        customRuns = -1;
+        startMineHere();
     }
 
     // ---------- Menyu ----------
@@ -3090,6 +3334,9 @@ public class ExampleModClient implements ClientModInitializer {
                 this.addRenderableWidget(Button.builder(Component.literal("Mine qil (warpsiz)"), btn -> {
                     saveBoxes();
                     Minecraft.getInstance().setScreen(null);
+                    customMine = null;
+                    mineHereHop = false;
+                    customRuns = -1;
                     startMineHere();
                 }).bounds(cx + 2, ty + 24, 128, 20).build());
                 by = ty + 50;
