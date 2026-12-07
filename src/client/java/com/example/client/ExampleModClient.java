@@ -1210,12 +1210,18 @@ public class ExampleModClient implements ClientModInitializer {
             gx = loot.getX();
             gz = loot.getZ();
             double hdl = Math.sqrt((gx - p.getX()) * (gx - p.getX()) + (gz - p.getZ()) * (gz - p.getZ()));
-            if (lootDig || mineStuck > 12) gy = loot.getY() + 0.25;
-            else gy = Math.max(loot.getY() + 0.1, p.getEyeY() - 0.45 * hdl); // pastga ko'p egilmaymiz
+            if (lootDig || mineStuck > 12) gy = loot.getY() + 0.25; // devor ortida: faqat qazish uchun unga qaraymiz
+            else gy = p.getEyeY(); // yurayotgan tomonga to'g'ri qaraymiz, yerga emas
         } else {
             gx = mineTarget.getX() + 0.5;
             gy = mineTarget.getY() + 0.5;
             gz = mineTarget.getZ() + 0.5;
+            // uzoqda bo'lsak: yurayotgan tomonga qaraymiz (boshni ko'p egmaymiz), yaqinlashganda blokka aniq qaraymiz
+            double hdt = Math.sqrt((gx - p.getX()) * (gx - p.getX()) + (gz - p.getZ()) * (gz - p.getZ()));
+            if (p.getEyePosition().distanceTo(new Vec3(gx, gy, gz)) > 5.5) {
+                double lim = 0.2 * hdt;
+                gy = p.getEyeY() + Math.max(-lim, Math.min(lim, gy - p.getEyeY()));
+            }
         }
 
         boolean aimed = lookSmooth(mc, gx, gy, gz);
