@@ -321,6 +321,464 @@ public class ExampleModClient implements ClientModInitializer {
     static final boolean[] MINER_ON = {true, true, true, true, true}; // har bir komandani yoqish/o'chirish
     static boolean minerWithPeople = false; // "Odam bilan": warpda odam bo'lsa keyingisiga o'tadi
     static boolean minerAuto = true;        // block tugasa o'zi mine'ga boradi
+    // ---------- Tier: ombordagi comprest/super/ultra ni eslab qolish ----------
+    static boolean tierOn = false;
+    static double[] TIER_POS = new double[3];                       // tier kit yasaladigan vileger koordinatasi
+    static final Map<String, int[]> TIER_SEEN = new HashMap<>();   // omborlar: {comprest, super, ultra}
+    static int tierScanId = -1;
+    static String tierLastMsg = "";
+    // 2..10-tier uchun BITTA zirh narxi (comprest hisobida: 1 super = 32, 1 ultra = 1024)
+    static final long[] TIER_COST = {12, 24, 64, 6 * 32, 24 * 32, 64 * 32, 8 * 1024, 16 * 1024, 32 * 1024};
+    static final int TIER_PIECES = 3; // ko'krak, shim, botinka (shlem kerak emas)
+
+    static boolean tierPosSet() {
+        return TIER_POS[0] != 0 || TIER_POS[1] != 0 || TIER_POS[2] != 0;
+    }
+
+    // Ochilgan ombor/shulkerdagi comprest, super, ultra ni sanab, eslab qoladi
+    static void tierScan(Minecraft mc, AbstractContainerMenu menu, int cs) {
+        if (!tierOn || menu.containerId == tierScanId) return;
+        tierScanId = menu.containerId;
+        int c = 0;
+        int sp = 0;
+        int u = 0;
+        for (int i = 0; i < cs; i++) {
+            ItemStack st = menu.getSlot(i).getItem();
+            if (st.isEmpty()) continue;
+            if (st.getItem() == COMPREST) c += st.getCount();
+            else if (st.getItem() == SUPER) sp += st.getCount();
+            else if (st.getItem() == ULTRA) u += st.getCount();
+        }
+        String key = (sst == SS_SH_TAKE ? "sh" + src + ":" + shChestSlot : "c" + src);
+        TIER_SEEN.put(key, new int[]{c, sp, u});
+        tierReport(mc);
+    }
+
+    static void tierReport(Minecraft mc) {
+        long c = count(mc, COMPREST);
+        long sp = count(mc, SUPER);
+        long u = count(mc, ULTRA);
+        for (int[] a : TIER_SEEN.values()) {
+            c += a[0];
+            sp += a[1];
+            u += a[2];
+        }
+        long avail = c + sp * 32 + u * 1024;
+        long cum = 0;
+        int reach = 1;
+        for (int i = 0; i < TIER_COST.length; i++) {
+            cum += TIER_COST[i] * TIER_PIECES;
+            if (cum <= avail) reach = i + 2;
+            else break;
+        }
+        String m = "Tier: comprest " + c + ", super " + sp + ", ultra " + u + " | " + reach + "-tier gacha yetadi";
+        if (!m.equals(tierLastMsg)) {
+            tierLastMsg = m;
+            msg(m);
+        }
+    }
+
+    // ===================== TIER KIT YASASH =====================
+    static final int ST_TIER = 9;
+    static final int SM_TIER = 4;           // omborlardan comprest/super/ultra olish rejimi
+    static final int TIER_ST = 4;           // tier vilegeri "stansiya" raqami
+    static boolean tierJob = false;
+    static int tierPhase = 0, tierWait = 0, tierPass = 0, tierRetry = 0, tierUnpackTrips = 0, tierLastSig = -1;
+    static boolean tierWantUnpack = false;
+    static boolean invTierOnly = false;     // Inv mexanizmi faqat tier zirhlarni joylaydi
+    static String tierSummary = "";
+    static Item unpackFrom = null;          // comprest villagerida teskari savdo: shu itemni bo'laklaymiz
+    static int unpackLeft = 0;
+    static final List<long[]> unpackQueue = new ArrayList<>();
+    static long tierCooldownUntil = 0;
+    static final long TIER_TRIGGER_EQ = 20L * 1024L; // jami 20 ultra (comprest hisobida)
+    static int tph = 0, tpoll = 0, tIdx = -1;
+
+    static long[] tierTotals(Minecraft mc) {
+        long c = count(mc, COMPREST);
+        long sp = count(mc, SUPER);
+        long u = count(mc, ULTRA);
+        for (int[] a : TIER_SEEN.values()) {
+            c += a[0];
+            sp += a[1];
+            u += a[2];
+        }
+        return new long[]{c, sp, u};
+    }
+
+    static int freeSlots(Minecraft mc) {
+        int n = 0;
+        for (int i = 0; i < 36; i++) {
+            if (mc.player.getInventory().getItem(i).isEmpty()) n++;
+        }
+        return n;
+    }
+
+    static boolean tierShouldRun(Minecraft mc) {
+        if (!tierOn || tierJob || !tierPosSet() || !echSet()) return false;
+        if (System.currentTimeMillis() < tierCooldownUntil) return false;
+        long[] t = tierTotals(mc);
+        return t[0] + t[1] * 32 + t[2] * 1024 >= TIER_TRIGGER_EQ;
+    }
+
+    // "Chestplate | Tier 3" nomli zirhdan 3 ni o'qiydi (ko'krak, shim, botinka); boshqasi uchun -1
+    static int tierOf(ItemStack st) {
+        if (st.isEmpty()) return -1;
+        String path = BuiltInRegistries.ITEM.getKey(st.getItem()).getPath();
+        if (!(path.endsWith("_chestplate") || path.endsWith("_leggings") || path.endsWith("_boots"))) return -1;
+        String n = st.getHoverName().getString();
+        int i = n.indexOf("Tier ");
+        if (i < 0) return -1;
+        int j = i + 5;
+        int v = 0;
+        boolean any = false;
+        while (j < n.length() && Character.isDigit(n.charAt(j))) {
+            v = v * 10 + (n.charAt(j) - '0');
+            j++;
+            any = true;
+        }
+        return any ? v : -1;
+    }
+
+    static boolean isTierPiece(ItemStack st) {
+        return tierOf(st) > 0;
+    }
+
+    static boolean tierHasPieces(Minecraft mc) {
+        for (int i = 0; i < 36; i++) {
+            if (isTierPiece(mc.player.getInventory().getItem(i))) return true;
+        }
+        for (int s : new int[]{6, 7, 8}) {
+            if (isTierPiece(mc.player.inventoryMenu.getSlot(s).getItem())) return true;
+        }
+        return false;
+    }
+
+    static int tierMinLevel(Minecraft mc) {
+        int m = 99;
+        for (int i = 0; i < 36; i++) {
+            int t = tierOf(mc.player.getInventory().getItem(i));
+            if (t > 0 && t < m) m = t;
+        }
+        return m == 99 ? 0 : m;
+    }
+
+    static Item prevOf(Item i) {
+        if (i == ULTRA) return SUPER;
+        if (i == SUPER) return COMPREST;
+        if (i == COMPREST) return SHARD;
+        return null;
+    }
+
+    // Ishni tugatish (muvaffaqiyatli yoki bekor) va oddiy zanjirga qaytish
+    static void tierEnd(Minecraft mc, String note, boolean ok) {
+        if (screenBlocks(mc)) mc.player.closeContainer();
+        tierJob = false;
+        tierPhase = 0;
+        tierWantUnpack = false;
+        invTierOnly = false;
+        unpackFrom = null;
+        unpackLeft = 0;
+        unpackQueue.clear();
+        smode = SM_BLOCKS;
+        TIER_SEEN.clear();
+        tierScanId = -1;
+        tierLastMsg = "";
+        tierCooldownUntil = System.currentTimeMillis() + (ok ? 120000L : 600000L);
+        msg((ok ? "Tier kit tayyor: " : "Tier bekor: ") + note);
+        int f = pickNext(mc, -1);
+        if (f >= 0) goTo(mc, f);
+        else noWork(mc);
+    }
+
+    static void beginTierJob(Minecraft mc) {
+        tierJob = true;
+        tierPhase = 1;
+        tierPass = 0;
+        tierRetry = 0;
+        tierUnpackTrips = 0;
+        tierLastSig = -1;
+        tierWantUnpack = false;
+        unpackFrom = null;
+        unpackLeft = 0;
+        unpackQueue.clear();
+        if (freeSlots(mc) < 4) {
+            tierEnd(mc, "inventarda kamida 4 ta bo'sh joy kerak", false);
+            return;
+        }
+        msg("Tier: kit yasash boshlandi");
+        tierGather(mc);
+    }
+
+    static void tierGather(Minecraft mc) {
+        smode = SM_TIER;
+        beginStorage(mc, "Tier: ombordan comprest/super/ultra olinmoqda");
+    }
+
+    // Ochiq omborni (yoki shulkerni) bo'shatib, comprest/super/ultra ni inventarga oladi
+    static int takeAmethyst(Minecraft mc) {
+        if (!isContainerScreen(mc)) return 0;
+        AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
+        int cs = menu.slots.size() - 36;
+        if (cs <= 0) return 0;
+        tierScan(mc, menu, cs);
+        if (takeWait > 0) {
+            takeWait--;
+            return -1;
+        }
+        for (int i = 0; i < cs; i++) {
+            ItemStack st = menu.getSlot(i).getItem();
+            if (st.isEmpty()) continue;
+            Item it = st.getItem();
+            if ((it == COMPREST || it == SUPER || it == ULTRA) && room(mc, st) > 0) {
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, i, 0, ClickType.QUICK_MOVE, mc.player);
+                takenStacks++;
+                takeWait = 2;
+                return -1;
+            }
+        }
+        return takenStacks > 0 ? 1 : 0;
+    }
+
+    static void tierGatherDone(Minecraft mc) {
+        smode = SM_BLOCKS;
+        long eq = count(mc, COMPREST) + count(mc, SUPER) * 32L + count(mc, ULTRA) * 1024L;
+        if (eq < TIER_COST[0] * TIER_PIECES) {
+            tierEnd(mc, "resurs yetmadi", false);
+            return;
+        }
+        tierPrepKit(mc);
+    }
+
+    static void tierPrepKit(Minecraft mc) {
+        stopKeys(mc);
+        if (!tierHasPieces(mc)) {
+            msg("Tier: /kit starter");
+            mc.getConnection().sendCommand("kit starter");
+            state = ST_TIER;
+            tierPhase = 2;
+            tierWait = 80;
+            return;
+        }
+        tierUnequip(mc);
+    }
+
+    // Kiyilgan tier zirhlarni (ko'krak, shim, botinka) yechamiz
+    static void tierUnequip(Minecraft mc) {
+        int cid = mc.player.inventoryMenu.containerId;
+        for (int s : new int[]{6, 7, 8}) {
+            if (isTierPiece(mc.player.inventoryMenu.getSlot(s).getItem())) {
+                mc.gameMode.handleInventoryMouseClick(cid, s, 0, ClickType.QUICK_MOVE, mc.player);
+            }
+        }
+        state = ST_TIER;
+        tierPhase = 3;
+        tierWait = 12;
+    }
+
+    static void tickTierWait(Minecraft mc) {
+        stopKeys(mc);
+        if (tierWait > 0) {
+            tierWait--;
+            return;
+        }
+        if (tierPhase == 2) {
+            if (!tierHasPieces(mc)) {
+                tierEnd(mc, "/kit starter ishlamadi (kit allaqachon olingan bo'lishi mumkin)", false);
+                return;
+            }
+            tierUnequip(mc);
+        } else if (tierPhase == 3) {
+            tierPhase = 5;
+            tierGoVillager(mc);
+        }
+    }
+
+    static void tierGoVillager(Minecraft mc) {
+        station = TIER_ST;
+        sigBefore = signature(mc);
+        msg("-> Tier vileger");
+        goToPoint(mc, TIER_POS, TIER_ST, OPEN);
+    }
+
+    // n dona p itemi kerak: yuqori itemlarni (ultra -> super -> comprest) bo'laklash rejasi
+    static boolean planUnpack(Minecraft mc, Item p, long n) {
+        unpackQueue.clear();
+        if (n <= 0) return true;
+        int idx = p == COMPREST ? 0 : (p == SUPER ? 1 : 2);
+        if (idx >= 2) return false;
+        long[] have = {count(mc, COMPREST), count(mc, SUPER), count(mc, ULTRA)};
+        long[] want = new long[3];
+        long need = n;
+        for (int lvl = idx + 1; lvl <= 2; lvl++) {
+            long k = (need + 31) / 32;
+            want[lvl] = k;
+            need = Math.max(0, k - have[lvl]);
+            if (need == 0) break;
+        }
+        if (need > 0) {
+            unpackQueue.clear();
+            return false;
+        }
+        for (int lvl = 2; lvl > idx; lvl--) {
+            if (want[lvl] > 0) unpackQueue.add(new long[]{lvl, want[lvl]});
+        }
+        return true;
+    }
+
+    static void tierNextUnpack(Minecraft mc) {
+        while (!unpackQueue.isEmpty()) {
+            long[] op = unpackQueue.remove(0);
+            if (op[1] <= 0) continue;
+            unpackFrom = op[0] == 2 ? ULTRA : (op[0] == 1 ? SUPER : COMPREST);
+            unpackLeft = (int) op[1];
+            station = 2;
+            sigBefore = signature(mc);
+            msg("Tier: bo'laklash (" + unpackLeft + " ta)");
+            goToPoint(mc, STATIONS[2], 2, OPEN);
+            return;
+        }
+        tierGoVillager(mc);
+    }
+
+    // Vileger oynasi yopilgandan keyin keyingi qadam
+    static void tierAfterVisit(Minecraft mc) {
+        if (unpackFrom != null) {
+            unpackFrom = null;
+            unpackLeft = 0;
+            tierNextUnpack(mc);
+            return;
+        }
+        if (tierWantUnpack) {
+            tierWantUnpack = false;
+            if (++tierUnpackTrips > 6) {
+                tierStore(mc);
+                return;
+            }
+            tierNextUnpack(mc);
+            return;
+        }
+        tierStore(mc);
+    }
+
+    // Tayyor zirhlarni /spawn orqali enderchest (yoki shulker) ga qo'yish
+    static void tierStore(Minecraft mc) {
+        if (!tierHasPieces(mc)) {
+            tierEnd(mc, "zirh topilmadi", false);
+            return;
+        }
+        tierSummary = tierMinLevel(mc) + "-tier";
+        msg("Tier: " + tierSummary + " zirhlar tayyor. /spawn, keyin enderchest");
+        stopKeys(mc);
+        tierPhase = 4;
+        state = ST_MINER;
+        mst = MS_SPAWN_WAIT;
+        mtick = 0;
+        mc.getConnection().sendCommand("spawn");
+    }
+
+    // Tier vilegerida: eng past tierdagi zirhni keyingi tierga ko'taramiz
+    static void tickTierTrade(Minecraft mc, MerchantMenu menu) {
+        if (tph == 0) {
+            int bestTier = 99;
+            int same = 0;
+            ItemStack bestPiece = ItemStack.EMPTY;
+            for (int i = 0; i < 36; i++) {
+                ItemStack st = mc.player.getInventory().getItem(i);
+                int tr = tierOf(st);
+                if (tr <= 0) continue;
+                if (tr < bestTier) {
+                    bestTier = tr;
+                    bestPiece = st;
+                    same = 1;
+                } else if (tr == bestTier) {
+                    same++;
+                }
+            }
+            if (bestPiece.isEmpty()) {
+                finishVisit(mc);
+                return;
+            }
+            if (bestTier >= 10) {
+                msg("Tier: hamma zirh 10-tier");
+                finishVisit(mc);
+                return;
+            }
+            int idx = -1;
+            for (int i = 0; i < menu.getOffers().size(); i++) {
+                MerchantOffer o = menu.getOffers().get(i);
+                if (o.isOutOfStock()) continue;
+                if (o.getCostA().getItem() == bestPiece.getItem() && tierOf(o.getCostA()) == bestTier
+                        && tierOf(o.getResult()) == bestTier + 1) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0) {
+                msg("Tier: " + bestTier + "-tierdan keyingi savdo topilmadi");
+                finishVisit(mc);
+                return;
+            }
+            ItemStack pay = menu.getOffers().get(idx).getCostB();
+            int need = pay.isEmpty() ? 0 : pay.getCount();
+            long haveP = pay.isEmpty() ? 0 : count(mc, pay.getItem());
+            if (haveP < (long) need * same) { // butun daraja uchun yetmasa, avval bo'laklaymiz
+                if (planUnpack(mc, pay.getItem(), (long) need * same - haveP)) {
+                    tierWantUnpack = true;
+                } else {
+                    msg("Tier: resurs yetmadi (" + (bestTier + 1) + "-tier uchun)");
+                }
+                finishVisit(mc);
+                return;
+            }
+            int sig = bestTier * 1000 + same;
+            if (sig == tierLastSig) tierRetry++;
+            else {
+                tierRetry = 0;
+                tierLastSig = sig;
+            }
+            if (tierRetry > 3) {
+                msg("Tier: savdo bajarilmayapti");
+                finishVisit(mc);
+                return;
+            }
+            mc.getConnection().send(new ServerboundSelectTradePacket(idx));
+            tIdx = idx;
+            tph = 1;
+            tpoll = 0;
+            wait = 2;
+            return;
+        }
+        if (tph == 1) { // server zirh va to'lovni qo'yishini kutamiz
+            if (!menu.getSlot(0).getItem().isEmpty() && menu.getSlot(2).hasItem()) {
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, 2, 0, ClickType.QUICK_MOVE, mc.player);
+                tph = 2;
+                wait = 4;
+                return;
+            }
+            tpoll++;
+            if (tpoll == 6) {
+                menu.setSelectionHint(tIdx);
+                menu.tryMoveItems(tIdx);
+            }
+            if (tpoll > 30) {
+                msg("Tier: savdo oynasi to'lmadi");
+                finishVisit(mc);
+            }
+            return;
+        }
+        if (tph == 2) { // qolgan kirish itemlarini inventarga qaytaramiz
+            if (!menu.getSlot(0).getItem().isEmpty()) {
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, 0, 0, ClickType.QUICK_MOVE, mc.player);
+            }
+            if (!menu.getSlot(1).getItem().isEmpty()) {
+                mc.gameMode.handleInventoryMouseClick(menu.containerId, 1, 0, ClickType.QUICK_MOVE, mc.player);
+            }
+            tph = 0;
+            wait = 3;
+        }
+    }
+
     static boolean mineHere = false;        // "Mine qil": warpga tp qilmasdan, turgan joyida mine qiladi
     static boolean mineHereHop = false;     // "butunlay": odam kelsa boshqa warp mine'ga o'tadi (Odam bilan yoqiq bo'lsa)
     static int customRuns = -1;             // maxsus bloklar bilan nechta mine'ga tushish qoldi (-1 = cheksiz)
@@ -358,6 +816,8 @@ public class ExampleModClient implements ClientModInitializer {
             }
             l.add("ech=" + ECH[0] + " " + ECH[1] + " " + ECH[2]);
             l.add("elytra=" + (elytraOn ? "1" : "0"));
+            l.add("tier=" + (tierOn ? "1" : "0"));
+            l.add("tp=" + TIER_POS[0] + " " + TIER_POS[1] + " " + TIER_POS[2]);
             Files.write(coordsFile(), l, StandardCharsets.UTF_8);
         } catch (IOException e) {
             // saqlab bo'lmadi: xotirada qoladi
@@ -392,6 +852,11 @@ public class ExampleModClient implements ClientModInitializer {
                     if (a != null) System.arraycopy(a, 0, ECH, 0, 3);
                 } else if (k.equals("elytra")) {
                     elytraOn = v.equals("1");
+                } else if (k.equals("tier")) {
+                    tierOn = v.equals("1");
+                } else if (k.equals("tp")) {
+                    double[] a = parse3(v);
+                    if (a != null) System.arraycopy(a, 0, TIER_POS, 0, 3);
                 }
             }
         } catch (IOException e) {
@@ -647,6 +1112,10 @@ public class ExampleModClient implements ClientModInitializer {
             stop("Kirka ham, shulker ham yo'q: hammasi ochildi");
         } else if (smode == SM_DEPOSIT) {
             stop("Joy yo'q: enderchest va shulkerlar to'la");
+        } else if (smode == SM_TIER) {
+            tierGatherDone(mc); // omborlarda boshqa comprest/super/ultra qolmadi
+        } else if (smode == SM_INV && invTierOnly) {
+            tierEnd(mc, "ombor to'la, zirhlar inventarda qoldi", true);
         } else if (smode == SM_INV) {
             stop("Inv: joy yo'q, ombor va shulkerlar to'la (hech narsa tashlanmadi)");
         } else if (smode == SM_BLOCKS) {
@@ -847,6 +1316,7 @@ public class ExampleModClient implements ClientModInitializer {
     // Omborga solinadigan itemmi? (mod ishlatadigan itemlar, elytra (yoqiq bo'lsa) va axlat qoladi)
     static boolean invDepositable(ItemStack st, boolean intoShulker) {
         if (st.isEmpty()) return false;
+        if (invTierOnly) return isTierPiece(st); // tier kit: faqat tayyor zirhlar
         Item it = st.getItem();
         if (in(it, ALL)) return false;
         if (elytraOn && (it == Items.ELYTRA || it == Items.FIREWORK_ROCKET)) return false;
@@ -930,6 +1400,7 @@ public class ExampleModClient implements ClientModInitializer {
     static int work(Minecraft mc) {
         if (smode == SM_DEPOSIT || smode == SM_INV) return depositBlocks(mc);
         if (smode == SM_PICK) return takePick(mc);
+        if (smode == SM_TIER) return takeAmethyst(mc);
         return takeBlocks(mc);
     }
 
@@ -1033,8 +1504,16 @@ public class ExampleModClient implements ClientModInitializer {
         if (mst == MS_SPAWN_WAIT) {
             stopKeys(mc);
             if (mtick >= SPAWN_WAIT) {
-                smode = SM_DEPOSIT;
-                depKeep = KEEP_STACKS;
+                if (tierJob) { // tier zirhlarni enderchest/shulkerga qo'yamiz (team echest emas)
+                    smode = SM_INV;
+                    invTierOnly = true;
+                    invPass = 0;
+                    invWait = 0;
+                    depKeep = 0;
+                } else {
+                    smode = SM_DEPOSIT;
+                    depKeep = KEEP_STACKS;
+                }
                 curLoc = -1;
                 gotoEnderchest(mc);
             }
@@ -1819,6 +2298,9 @@ public class ExampleModClient implements ClientModInitializer {
         if (o.isOutOfStock()) return false;
         Item ai = a.getItem();
         Item ri = res.getItem();
+        if (s == 2 && unpackFrom != null) { // tier uchun: 1 ultra -> 32 super, 1 super -> 32 comprest
+            return ai == unpackFrom && a.getCount() == 1 && ri == prevOf(unpackFrom) && res.getCount() == 32;
+        }
         if (s == 0) return in(ai, BLOCKS) && !in(ri, BLOCKS);
         if (s == 1) return in(ai, RAWS) && ri == SHARD;
         return a.getCount() == 32 && nextOf(ai) != null && ri == nextOf(ai);
@@ -2046,6 +2528,12 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     static void stop(String why) {
+        tierJob = false;
+        tierWantUnpack = false;
+        invTierOnly = false;
+        unpackFrom = null;
+        unpackLeft = 0;
+        unpackQueue.clear();
         mineHere = false;
         mineHereHop = false;
         customRuns = -1;
@@ -2072,6 +2560,10 @@ public class ExampleModClient implements ClientModInitializer {
 
     static void finishVisit(Minecraft mc) {
         mc.player.closeContainer();
+        if (tierJob && (station == TIER_ST || unpackFrom != null)) {
+            tierAfterVisit(mc);
+            return;
+        }
         if (signature(mc) == sigBefore) {
             stop(spaceFull ? "inventar to'ldi" : "o'zgarish bo'lmadi");
             return;
@@ -2083,6 +2575,10 @@ public class ExampleModClient implements ClientModInitializer {
 
     // ---------- ombor ----------
     static void noWork(Minecraft mc) {
+        if (tierShouldRun(mc)) {
+            beginTierJob(mc);
+            return;
+        }
         if (count(mc, BLOCKS) > 0 || count(mc, RAWS) > 0) {
             stop("inventarda joy yo'q");
             return;
@@ -2106,6 +2602,16 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     static void afterStorage(Minecraft mc) {
+        if (smode == SM_TIER) {
+            boolean more = takenStacks > 0 && tierPass < 8 && freeSlots(mc) >= 3;
+            if (more) {
+                tierPass++;
+                tierGather(mc);
+            } else {
+                tierGatherDone(mc);
+            }
+            return;
+        }
         if (smode == SM_INV) {
             if (invLeftover(mc) > 0) {
                 if (invPass < 3) { // zirh endi inventarga tushgan bo'lishi mumkin: yana bir marta
@@ -2115,6 +2621,10 @@ public class ExampleModClient implements ClientModInitializer {
                 } else {
                     stop("Inv: hammasini joylab bo'lmadi, ombor to'la (hech narsa tashlanmadi)");
                 }
+                return;
+            }
+            if (invTierOnly) {
+                tierEnd(mc, tierSummary + " zirhlar enderchestga qo'yildi", true);
                 return;
             }
             smode = SM_BLOCKS;
@@ -2227,6 +2737,7 @@ public class ExampleModClient implements ClientModInitializer {
         AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
         int cs = menu.slots.size() - 36;
         if (cs <= 0) return 0;
+        tierScan(mc, menu, cs);
         if (takeWait > 0) {
             takeWait--;
             return -1;
@@ -2632,6 +3143,8 @@ public class ExampleModClient implements ClientModInitializer {
             tickJunk(mc);
         } else if (state == ST_INV) {
             tickInv(mc);
+        } else if (state == ST_TIER) {
+            tickTierWait(mc);
         } else if (state == ST_MINER) {
             tickMiner(mc);
         }
@@ -2787,6 +3300,8 @@ public class ExampleModClient implements ClientModInitializer {
             spaceFull = false;
             did = false;
             passProgress = false;
+            tph = 0;
+            tpoll = 0;
             t = 0;
             return;
         }
@@ -2864,14 +3379,23 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
 
+        if (station == TIER_ST) {
+            tickTierTrade(mc, menu);
+            return;
+        }
+
         if (ph == 0) { // keyingi mos trade'ni topish
+            if (unpackFrom != null && unpackLeft <= 0) {
+                finishVisit(mc);
+                return;
+            }
             while (ti < size && !(accept(menu.getOffers().get(ti), station)
                     && hasCost(mc, menu.getOffers().get(ti)))) {
                 ti++;
             }
             if (ti >= size || (station == 0 && budget <= 0)) {
                 // comprest villageri: yangi hosil bo'lgan itemlar uchun qayta aylanish
-                if (station == 2 && passProgress && hasWork(mc, 2)) {
+                if (station == 2 && unpackFrom == null && passProgress && hasWork(mc, 2)) {
                     passProgress = false;
                     ti = 0;
                     return;
@@ -2917,6 +3441,7 @@ public class ExampleModClient implements ClientModInitializer {
             }
             int roomTrades = room(mc, o.getResult()) / r;
             int n = Math.min(avail, roomTrades);
+            if (unpackFrom != null) n = Math.min(n, unpackLeft);
             if (station == 0) n = Math.min(n, budget);
             if (n <= 0) {
                 if (roomTrades <= 0) spaceFull = true;
@@ -2924,6 +3449,7 @@ public class ExampleModClient implements ClientModInitializer {
                 return;
             }
             if (station == 0) budget -= n;
+            if (unpackFrom != null) unpackLeft -= n;
             did = true;
             if (n == avail) {
                 mc.gameMode.handleInventoryMouseClick(menu.containerId, 2, 0, ClickType.QUICK_MOVE, mc.player);
@@ -3103,6 +3629,7 @@ public class ExampleModClient implements ClientModInitializer {
         private final EditBox[] ruleRep = new EditBox[4];
         private EditBox addBox;
         private Button statusBtn;
+        private final EditBox[] tierBox = new EditBox[3];
         static final int JROWS = 5;
 
         AutoTradeScreen() {
@@ -3127,6 +3654,9 @@ public class ExampleModClient implements ClientModInitializer {
                     for (int i = 0; i < 3; i++) {
                         parseInto(boxes[s][i], STATIONS[s], i);
                     }
+                }
+                for (int i = 0; i < 3; i++) {
+                    if (tierBox[i] != null) parseInto(tierBox[i], TIER_POS, i);
                 }
                 saveCoords();
             } else if (menuTab == 1) {
@@ -3216,7 +3746,37 @@ public class ExampleModClient implements ClientModInitializer {
                         boxes[row][2].setValue(fmt(mc.player.getZ()));
                     }).bounds(cx + 60, y, 50, 20).build());
                 }
-                by = 32 + N * 26 + 4;
+                int ty0 = 32 + N * 26 + 2;
+                Button tlabel = Button.builder(Component.literal("Tier uchun vileger:"), btn -> { })
+                        .bounds(cx - 130, ty0, 120, 14).build();
+                tlabel.active = false;
+                this.addRenderableWidget(tlabel);
+                int ty1 = ty0 + 16;
+                for (int i = 0; i < 3; i++) {
+                    EditBox b = new EditBox(this.font, cx - 130 + i * 62, ty1, 58, 20, Component.literal(hints[i]));
+                    b.setHint(Component.literal("T" + hints[i]));
+                    b.setMaxLength(12);
+                    if (tierPosSet()) b.setValue(fmt(TIER_POS[i]));
+                    tierBox[i] = b;
+                    this.addRenderableWidget(b);
+                }
+                this.addRenderableWidget(Button.builder(Component.literal("Joyim"), btn -> {
+                    Minecraft mc = Minecraft.getInstance();
+                    if (mc.player == null) return;
+                    tierBox[0].setValue(fmt(mc.player.getX()));
+                    tierBox[1].setValue(fmt(mc.player.getY()));
+                    tierBox[2].setValue(fmt(mc.player.getZ()));
+                }).bounds(cx + 60, ty1, 50, 20).build());
+                this.addRenderableWidget(Button.builder(Component.literal(tierOn ? "Tier: ON" : "Tier: OFF"), btn -> {
+                    saveBoxes();
+                    tierOn = !tierOn;
+                    TIER_SEEN.clear();
+                    tierScanId = -1;
+                    tierLastMsg = "";
+                    saveCoords();
+                    this.rebuildWidgets();
+                }).bounds(cx - 130, ty1 + 24, 120, 18).build());
+                by = ty1 + 24 + 22;
             } else if (menuTab == 1) {
                 int y = 40;
                 for (int i = 0; i < 3; i++) {
