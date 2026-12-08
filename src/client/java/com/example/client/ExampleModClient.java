@@ -790,6 +790,8 @@ public class ExampleModClient implements ClientModInitializer {
     static boolean mineDone = false;
     static BlockPos mineTarget = null;
     static Set<Long> mineBad = new HashSet<>();
+    static int brokenSinceLoot = 0;              // yerdagi bloklarni olishdan beri nechta nishon qazildi
+    static final int LOOT_EVERY = 4;             // har 4 ta blok qazilgach, tushganlarini yig'amiz
     static Set<Long> badObs = new HashSet<>();   // sindirib bo'lmaydigan yoki juda uzoq sinadigan to'siq bloklar
     static boolean lootDig = false;              // yerdagi blok devor ortida qolgan: devorni qazib boramiz
     static int lootDigTicks = 0;
@@ -1075,12 +1077,17 @@ public class ExampleModClient implements ClientModInitializer {
         return 2;
     }
 
-    record MineCand(BlockPos p, int rank, double d) {}
+    record MineCand(BlockPos p, int rank, int col, double d) {}
 
     // rankBelow dan past (muhimroq) bloklar ichidan eng yaqinini topadi.
     // strict = true bo'lsa, faqat to'siqsiz yetib boriladigan nishon qaytaradi (yo'q bo'lsa null).
     static BlockPos findMineTarget(Minecraft mc, int rankBelow, boolean strict) {
         BlockPos base = mc.player.blockPosition();
+        // 2 balandlikdagi ustunlar: avval to'g'risidagi (oyoq, bosh), keyin uning o'ng tomonidagisi (oyoq, bosh)
+        net.minecraft.core.Direction fdir = mc.player.getDirection();
+        BlockPos f0 = base.relative(fdir);
+        BlockPos r0 = f0.relative(fdir.getClockWise());
+        BlockPos[] colOrder = {f0, f0.above(), r0, r0.above()};
         List<MineCand> cand = new ArrayList<>();
         for (int x = -MINE_BOX_X; x <= MINE_BOX_X; x++) {
             for (int y = -MINE_BOX_Y; y <= MINE_BOX_Y; y++) {
@@ -1089,13 +1096,20 @@ public class ExampleModClient implements ClientModInitializer {
                     if (mineBad.contains(p.asLong()) || !isMineBlock(mc, p)) continue;
                     int rk = blockRank(mc, p);
                     if (rk >= rankBelow) continue;
-                    cand.add(new MineCand(p, rk, p.distSqr(base)));
+                    int col = 9;
+                    for (int ci = 0; ci < colOrder.length; ci++) {
+                        if (colOrder[ci].equals(p)) {
+                            col = ci;
+                            break;
+                        }
+                    }
+                    cand.add(new MineCand(p, rk, col, p.distSqr(base)));
                 }
             }
         }
         if (cand.isEmpty()) return null;
         // avval emerald, keyin diamond, keyin gold/iron; bir xillar ichida eng yaqini
-        cand.sort(java.util.Comparator.comparingInt(MineCand::rank).thenComparingDouble(MineCand::d));
+        cand.sort(java.util.Comparator.comparingInt(MineCand::rank).thenComparingInt(MineCand::col).thenComparingDouble(MineCand::d));
         Vec3 eye = mc.player.getEyePosition();
         int tested = 0;
         for (MineCand c : cand) {
@@ -1154,6 +1168,7 @@ public class ExampleModClient implements ClientModInitializer {
         mineLootTicks = 0;
         lootDig = false;
         lootDigTicks = 0;
+        brokenSinceLoot = 0;
         mineBad.clear();
         badObs.clear();
         digPos = null;
@@ -1620,14 +1635,7 @@ public class ExampleModClient implements ClientModInitializer {
 
         // yerdagi block (unga qaramaymiz, faqat yon tomondan yurib olamiz)
         ItemEntity loot = findLoot(mc);
-        if (loot != null) {
-            mineLootTicks++;
-            if (mineLootTicks > 160) {
-                ignored.add(loot.getId());
-                mineLootTicks = 0;
-                loot = null;
-            }
-        } else {
+        if (loot == null) {
             mineLootTicks = 0;
             lootDig = false;
             lootDigTicks = 0;
@@ -1635,6 +1643,7 @@ public class ExampleModClient implements ClientModInitializer {
 
         // keyingi qazish kerak bo'lgan block
         if (mineTarget != null && (mineBad.contains(mineTarget.asLong()) || !isMineBlock(mc, mineTarget))) {
+            if (!mineBad.contains(mineTarget.asLong())) brokenSinceLoot++; // nishon qazildi
             mineTarget = null;
         }
         // gold/iron/diamond qazilayotganda emerald (yoki diamond) paydo bo'lsa, o'shanga o'tamiz
@@ -1655,6 +1664,20 @@ public class ExampleModClient implements ClientModInitializer {
             mineTarget = findMineTarget(mc, 3, false);
             mineTicks = 0;
             mineStuck = 0;
+        }
+        // 4 ta blok qazilmaguncha yerdagini olmaymiz; 4 ta bo'lgach (yoki nishon qolmasa) yig'amiz
+        if (brokenSinceLoot >= LOOT_EVERY) {
+            if (loot == null) brokenSinceLoot = 0; // hammasi yig'ildi
+        } else if (loot != null && mineTarget != null) {
+            loot = null;
+        }
+        if (loot != null) {
+            mineLootTicks++;
+            if (mineLootTicks > 160) {
+                ignored.add(loot.getId());
+                mineLootTicks = 0;
+                loot = null;
+            }
         }
         boolean lootOnly = mineTarget == null && loot != null; // qazish kerak block yo'q, faqat yerdagisi qoldi
         if (mineTarget == null && loot == null) {
