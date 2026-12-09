@@ -3732,10 +3732,11 @@ public class ExampleModClient implements ClientModInitializer {
                 saveMiner();
                 this.rebuildWidgets();
             }).bounds(4, 28, 74, 18).build());
-            // Muallif: bosilganda Telegram ochiladi (o'zi ochilib ketmaydi)
-            this.addRenderableWidget(Button.builder(Component.literal("Telegram"), btn ->
-                    net.minecraft.Util.getPlatform().openUri("https://t.me/ZXC_MAXA")
-            ).bounds(this.width - 84, 4, 80, 18).build());
+            // Muallif: bosilganda Telegram havolasi nusxalanadi (o'zi ochilib ketmaydi)
+            this.addRenderableWidget(Button.builder(Component.literal("Telegram"), btn -> {
+                Minecraft.getInstance().keyboardHandler.setClipboard("https://t.me/ZXC_MAXA");
+                msg("Telegram havolasi nusxalandi: t.me/ZXC_MAXA");
+            }).bounds(this.width - 84, 4, 80, 18).build());
 
             int tabW = Math.max(40, Math.min(62, (this.width - 94) / 5));
             int tx = Math.max(90, cx - (5 * (tabW + 2)) / 2);
