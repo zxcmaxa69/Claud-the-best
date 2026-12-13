@@ -6,7 +6,6 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.network.ProtocolInfo;
 import net.minecraft.network.RegistryFriendlyByteBuf;
-import net.minecraft.network.chat.ChatType;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MessageSignature;
 import net.minecraft.network.chat.SignedMessageBody;
@@ -57,7 +56,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -216,7 +217,7 @@ public class SecondBot implements Runnable {
 
     // ---------- paket ishlovi ----------
     @SuppressWarnings({"rawtypes", "unchecked"})
-    private void handle(Packet<?> p) {
+    private void handle(Packet<?> p) throws Exception {
         if (p instanceof ClientboundLoginCompressionPacket c) {
             threshold = c.getCompressionThreshold();
         } else if (p instanceof ClientboundHelloPacket) {
@@ -247,8 +248,8 @@ public class SecondBot implements Runnable {
         } else if (p instanceof ClientboundFinishConfigurationPacket) {
             send(ServerboundFinishConfigurationPacket.INSTANCE);
             Function<ByteBuf, RegistryFriendlyByteBuf> dec = RegistryFriendlyByteBuf.decorator(access);
-            in = GameProtocols.CLIENTBOUND_TEMPLATE.bind(dec);
-            out = GameProtocols.SERVERBOUND_TEMPLATE.bind(dec);
+            in = (ProtocolInfo<?>) bindTemplate(GameProtocols.CLIENTBOUND_TEMPLATE, dec);
+            out = (ProtocolInfo<?>) bindTemplate(GameProtocols.SERVERBOUND_TEMPLATE, dec);
             phase = 2;
             status = "kirilmoqda...";
         } else if (p instanceof ClientboundLoginPacket) {
@@ -263,7 +264,7 @@ public class SecondBot implements Runnable {
             if (ov instanceof Boolean && (Boolean) ov) return; // actionbar
             addChat(textOf(p));
         } else if (p instanceof ClientboundPlayerChatPacket) {
-            String who = boundName(fld(p, ChatType.BoundNetwork.class, 0));
+            String who = boundName(fldByTypeName(p, "Bound"));
             Component un = (Component) fld(p, Component.class, 0);
             String msg;
             if (un != null) {
@@ -274,7 +275,7 @@ public class SecondBot implements Runnable {
             }
             addChat("<" + who + "> " + msg);
         } else if (p instanceof ClientboundDisguisedChatPacket) {
-            String who = boundName(fld(p, ChatType.BoundNetwork.class, 0));
+            String who = boundName(fldByTypeName(p, "Bound"));
             addChat("<" + who + "> " + textOf(p));
         } else if (p instanceof ClientboundContainerSetContentPacket) {
             if (intIn(p, 0) == 0) {
@@ -343,6 +344,41 @@ public class SecondBot implements Runnable {
             }
         }
         return null;
+    }
+
+    /** Turi nomida "Bound" bor birinchi maydon (ChatType.Bound / BoundNetwork). */
+    static Object fldByTypeName(Object o, String part) {
+        for (Field f : o.getClass().getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) continue;
+            if (f.getType().getName().contains(part)) {
+                try {
+                    f.setAccessible(true);
+                    return f.get(o);
+                } catch (Throwable e) {
+                    return null;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** bind(decorator[, context]) ni versiyadan qat'i nazar chaqiradi. */
+    static Object bindTemplate(Object template, Function<ByteBuf, RegistryFriendlyByteBuf> dec) throws Exception {
+        for (Method m : template.getClass().getDeclaredMethods()) {
+            Class<?>[] pt = m.getParameterTypes();
+            if (Modifier.isStatic(m.getModifiers()) || pt.length == 0 || pt[0] != Function.class) continue;
+            m.setAccessible(true);
+            if (pt.length == 1) return m.invoke(template, dec);
+            if (pt.length == 2) {
+                Object ctx = null;
+                if (pt[1].isInterface()) {
+                    ctx = Proxy.newProxyInstance(pt[1].getClassLoader(), new Class<?>[]{pt[1]},
+                            (pr, me, a) -> me.getReturnType() == boolean.class ? Boolean.FALSE : null);
+                }
+                return m.invoke(template, dec, ctx);
+            }
+        }
+        throw new IllegalStateException("bind topilmadi");
     }
 
     static Object fldPrim(Object o, Class<?> prim, int nth) {
