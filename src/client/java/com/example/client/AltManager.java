@@ -48,6 +48,7 @@ public class AltManager {
         String name;
         String pass = "";
         boolean main;
+        boolean enabled = false;   // "Yoqish" bosilgan (saqlanmaydi)
 
         Acc(String name, boolean main) {
             this.name = name;
@@ -401,17 +402,26 @@ public class AltManager {
             // o'ng panel: tugmalar
             int[] pos = {x0, 28};
             int maxX = this.width - 4;
-            flowBtn(pos, maxX, "Yoqish", () -> switchTo(cur));
             if (!cur.main) {
-                flowBtn(pos, maxX, "O'chirish", () -> {
-                    SAVED.remove(cur);
-                    save();
-                    sel = 0;
-                    passOpen = false;
+                flowBtn(pos, maxX, cur.enabled ? "O'chirish" : "Yoqish", () -> {
+                    if (cur.enabled) {
+                        cur.enabled = false;
+                        // shu akkaunt hozir o'yinda bo'lsa, asosiy akkauntga qaytiladi
+                        if (isActive(Minecraft.getInstance(), cur)) switchTo(mainAcc);
+                    } else {
+                        cur.enabled = true;
+                    }
                     this.rebuildWidgets();
                 });
                 flowBtn(pos, maxX, "Parol", () -> {
                     passOpen = !passOpen;
+                    this.rebuildWidgets();
+                });
+                flowBtn(pos, maxX, "X", () -> {
+                    SAVED.remove(cur);
+                    save();
+                    sel = 0;
+                    passOpen = false;
                     this.rebuildWidgets();
                 });
             }
@@ -423,7 +433,10 @@ public class AltManager {
                 });
             }
             flowBtn(pos, maxX, "O'yinga o't", () -> {
-                if (!isActive(Minecraft.getInstance(), cur)) switchTo(cur);
+                if (!isActive(Minecraft.getInstance(), cur)) {
+                    if (!cur.main) cur.enabled = true;
+                    switchTo(cur);
+                }
                 Minecraft.getInstance().setScreen(null);
             });
 
@@ -537,7 +550,7 @@ public class AltManager {
             if (sel >= list.size()) return;
             Acc cur = list.get(sel);
             boolean active = isActive(mc, cur);
-            String st = active ? "hozir o'yinda" : "o'yinda emas";
+            String st = active ? "hozir o'yinda" : (cur.main ? "o'yinda emas" : (cur.enabled ? "yoqilgan, kirishga tayyor" : "o'chiq"));
             String pw = cur.main ? "asosiy akkaunt" : (cur.pass.isEmpty() ? "parol yo'q" : "parol bor");
             g.drawString(f, trim("Nik: " + cur.name + "  |  " + st + "  |  " + pw, this.width - x0 - 4),
                     x0, infoY + 2, 0xFFFFFFFF);
