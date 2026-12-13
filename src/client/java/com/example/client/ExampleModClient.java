@@ -3527,6 +3527,7 @@ public class ExampleModClient implements ClientModInitializer {
         loadJunk();
         loadMiner();
         loadChat();
+        AltManager.init();
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
             if (!overlay) CHAT_QUEUE.add(message.getString());
         });
@@ -3732,6 +3733,10 @@ public class ExampleModClient implements ClientModInitializer {
                 saveMiner();
                 this.rebuildWidgets();
             }).bounds(4, 28, 74, 18).build());
+            this.addRenderableWidget(Button.builder(Component.literal("Akk"), btn -> {
+                saveBoxes();
+                Minecraft.getInstance().setScreen(new AltManager.AccountsScreen(this));
+            }).bounds(4, 50, 74, 18).build());
             // Muallif: bosilganda Telegram havolasi nusxalanadi (o'zi ochilib ketmaydi)
             this.addRenderableWidget(Button.builder(Component.literal("Telegram"), btn -> {
                 Minecraft.getInstance().keyboardHandler.setClipboard("https://t.me/ZXC_MAXA");
