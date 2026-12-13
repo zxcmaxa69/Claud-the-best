@@ -49,6 +49,7 @@ public class AltManager {
         String pass = "";
         boolean main;
         boolean enabled = false;   // "Yoqish" bosilgan (saqlanmaydi)
+        SecondBot bot;             // fonda ishlayotgan ikkinchi ulanish
 
         Acc(String name, boolean main) {
             this.name = name;
@@ -157,9 +158,7 @@ public class AltManager {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null) return;
         String low = text.toLowerCase();
-        if (low.contains("/register")) {
-            mc.player.connection.sendCommand("register " + autoPass + " " + autoPass);
-        } else if (low.contains("/login")) {
+        if (low.contains("/login")) {
             mc.player.connection.sendCommand("login " + autoPass);
         } else {
             return;
@@ -177,9 +176,39 @@ public class AltManager {
     }
 
     // ---------- almashtirish ----------
+    static void stopBot(Acc a) {
+        if (a.bot != null) {
+            a.bot.stop();
+            a.bot = null;
+        }
+        a.enabled = false;
+    }
+
+    /** Fonda ikkinchi ulanish ochadi (asosiy akkaunt serverda turgan bo'lishi kerak). */
+    static boolean startBot(Acc a) {
+        Minecraft mc = Minecraft.getInstance();
+        ServerData sd = mc.getCurrentServer();
+        if (sd == null || mc.getConnection() == null) {
+            addErr = "Avval asosiy akkaunt bilan serverga kiring";
+            return false;
+        }
+        try {
+            ServerAddress addr = ServerAddress.parseString(sd.ip);
+            a.bot = new SecondBot(a.name, a.pass, addr.getHost(), addr.getPort(),
+                    mc.getConnection().registryAccess());
+            a.bot.start();
+            addErr = "";
+            return true;
+        } catch (Throwable e) {
+            addErr = "Bot ochilmadi: " + e.getMessage();
+            return false;
+        }
+    }
+
     static void switchTo(Acc a) {
         Minecraft mc = Minecraft.getInstance();
         if (ExampleModClient.running) ExampleModClient.stop("akkaunt almashdi");
+        stopBot(a);
         swTarget = a;
         autoPass = null;
         swTicks = 0;
@@ -193,8 +222,21 @@ public class AltManager {
         ExampleModClient.msg("Akkaunt: " + a.name + " ga o'tilmoqda...");
     }
 
+    static int joinTicks = 0;
+
     static void tick(Minecraft mc) {
         if (autoCool > 0) autoCool--;
+        // server /login so'ramasa ham, kirgandan ~5 soniya keyin bir marta /login yoziladi
+        if (autoPass != null && autoTries == 0 && mc.player != null) {
+            if (++joinTicks >= 100) {
+                mc.player.connection.sendCommand("login " + autoPass);
+                autoTries++;
+                autoCool = 40;
+                joinTicks = 0;
+            }
+        } else {
+            joinTicks = 0;
+        }
         if (mc.getCurrentServer() != null) lastServer = mc.getCurrentServer();
         if (sw == SW_DISC) {
             swTicks++;
@@ -325,6 +367,22 @@ public class AltManager {
             this.parent = parent;
         }
 
+        private boolean lastOnline = false;
+
+        @Override
+        public void tick() {
+            super.tick();
+            List<Acc> l = all();
+            if (sel < l.size()) {
+                Acc c = l.get(sel);
+                boolean on = c.bot != null && c.bot.online;
+                if (on != lastOnline) {
+                    lastOnline = on;
+                    this.rebuildWidgets();
+                }
+            }
+        }
+
         @Override
         public boolean isPauseScreen() {
             return false;
@@ -405,10 +463,12 @@ public class AltManager {
             if (!cur.main) {
                 flowBtn(pos, maxX, cur.enabled ? "O'chirish" : "Yoqish", () -> {
                     if (cur.enabled) {
-                        cur.enabled = false;
+                        stopBot(cur);
                         // shu akkaunt hozir o'yinda bo'lsa, asosiy akkauntga qaytiladi
                         if (isActive(Minecraft.getInstance(), cur)) switchTo(mainAcc);
-                    } else {
+                    } else if (isActive(Minecraft.getInstance(), cur)) {
+                        cur.enabled = true;
+                    } else if (startBot(cur)) {
                         cur.enabled = true;
                     }
                     this.rebuildWidgets();
@@ -475,7 +535,7 @@ public class AltManager {
             chatW = this.width - chatX - 4;
 
             // chat yozish (faqat shu akkaunt o'yinda bo'lsa)
-            if (isActive(mc, cur) && mc.player != null) {
+            if ((isActive(mc, cur) && mc.player != null) || (cur.bot != null && cur.bot.online)) {
                 chatBox = new EditBox(this.font, x0, this.height - 24, Math.max(60, this.width - x0 - 70), 20,
                         Component.literal("chat"));
                 chatBox.setHint(Component.literal("chatga yozing"));
@@ -483,7 +543,8 @@ public class AltManager {
                 this.addRenderableWidget(chatBox);
                 this.addRenderableWidget(Button.builder(Component.literal("Yubor"), b -> {
                     String t = chatBox.getValue();
-                    sendChat(t.trim());
+                    if (cur.bot != null) cur.bot.sendChatText(t.trim());
+                    else sendChat(t.trim());
                     chatBox.setValue("");
                 }).bounds(chatBox.getX() + chatBox.getWidth() + 4, this.height - 24, 62, 20).build());
             } else {
@@ -550,7 +611,7 @@ public class AltManager {
             if (sel >= list.size()) return;
             Acc cur = list.get(sel);
             boolean active = isActive(mc, cur);
-            String st = active ? "hozir o'yinda" : (cur.main ? "o'yinda emas" : (cur.enabled ? "yoqilgan, kirishga tayyor" : "o'chiq"));
+            String st = cur.bot != null ? "bot: " + cur.bot.status : active ? "hozir o'yinda" : (cur.main ? "o'yinda emas" : (cur.enabled ? "yoqilgan, kirishga tayyor" : "o'chiq"));
             String pw = cur.main ? "asosiy akkaunt" : (cur.pass.isEmpty() ? "parol yo'q" : "parol bor");
             g.drawString(f, trim("Nik: " + cur.name + "  |  " + st + "  |  " + pw, this.width - x0 - 4),
                     x0, infoY + 2, 0xFFFFFFFF);
@@ -558,16 +619,21 @@ public class AltManager {
                 g.drawString(f, "Almashtirilmoqda...", x0, infoY + 13, 0xFFFFFF55);
             }
 
-            if (active && mc.player != null) {
-                if (wide || showInv) drawInv(g, f, mc.player, x0, invY);
+            SecondBot bt = cur.bot;
+            if (bt != null || (active && mc.player != null)) {
+                if (wide || showInv) {
+                    if (bt != null) drawBotInv(g, f, bt, x0, invY);
+                    else drawInv(g, f, mc.player, x0, invY);
+                }
                 int bottom = this.height - 36;
                 int n = Math.max(0, (bottom - chatTop) / 10);
                 g.fill(chatX - 2, chatTop - 2, chatX + chatW + 2, bottom + 2, 0x88000000);
                 List<FormattedCharSequence> lines = new ArrayList<>();
-                synchronized (CHAT_LOG) {
-                    int start = Math.max(0, CHAT_LOG.size() - 150);
-                    for (int i = start; i < CHAT_LOG.size(); i++) {
-                        lines.addAll(f.split(Component.literal(CHAT_LOG.get(i)), Math.max(40, chatW)));
+                List<String> src = bt != null ? bt.chat : CHAT_LOG;
+                synchronized (src) {
+                    int start = Math.max(0, src.size() - 150);
+                    for (int i = start; i < src.size(); i++) {
+                        lines.addAll(f.split(Component.literal(src.get(i)), Math.max(40, chatW)));
                     }
                 }
                 int maxOff = Math.max(0, lines.size() - n);
@@ -593,6 +659,22 @@ public class AltManager {
             if (!st.isEmpty()) {
                 g.renderItem(st, x + 1, y + 1);
                 g.renderItemDecorations(f, st, x + 1, y + 1);
+            }
+        }
+
+        private void drawBotInv(GuiGraphics g, Font f, SecondBot b, int x, int y) {
+            slot(g, f, b.inv[5], x, y);
+            slot(g, f, b.inv[6], x + 18, y);
+            slot(g, f, b.inv[7], x + 36, y);
+            slot(g, f, b.inv[8], x + 54, y);
+            slot(g, f, b.inv[45], x + 90, y);
+            for (int r = 0; r < 3; r++) {
+                for (int c = 0; c < 9; c++) {
+                    slot(g, f, b.inv[9 + r * 9 + c], x + c * 18, y + 18 + r * 18);
+                }
+            }
+            for (int c = 0; c < 9; c++) {
+                slot(g, f, b.inv[36 + c], x + c * 18, y + 18 + 3 * 18 + 4);
             }
         }
 
