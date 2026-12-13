@@ -72,6 +72,8 @@ public class AltManager {
 
     static int sel = 0, scroll = 0;
     static boolean showInv = false;   // tor ekranda inventar ko'rsatilsinmi
+    static String nickText = "";     // nik yozish joyidagi matn (qayta chizilganda saqlanadi)
+    static String addErr = "";
     static int chatOff = 0;           // chatni tepaga aylantirish (qator)
 
     // ---------- kirish ----------
@@ -312,7 +314,7 @@ public class AltManager {
     // ---------- ekran ----------
     static class AccountsScreen extends Screen {
         private final Screen parent;
-        private boolean adding = false, passOpen = false;
+        private boolean passOpen = false;
         private EditBox nickBox, passBox, chatBox;
         private int infoY, invY, chatTop, chatX, chatW, listX, listW, x0, visible;
         private boolean wide;
@@ -350,7 +352,7 @@ public class AltManager {
             listW = Math.max(90, Math.min(130, this.width / 3));
             x0 = listX + listW + 8;
             int listTop = 28;
-            int listBottom = this.height - 30;
+            int listBottom = this.height - 44;
             visible = Math.max(1, (listBottom - listTop) / 22);
             int maxScroll = Math.max(0, list.size() - visible);
             if (scroll > maxScroll) scroll = maxScroll;
@@ -386,20 +388,15 @@ public class AltManager {
                 }).bounds(listX + listW - 20, listBottom - 20, 20, 20).build());
             }
 
-            // chap pastda "+" va nik kiritish
-            this.addRenderableWidget(Button.builder(Component.literal("+"), b -> {
-                adding = !adding;
-                this.rebuildWidgets();
-            }).bounds(listX, this.height - 24, 24, 20).build());
-            if (adding) {
-                nickBox = new EditBox(this.font, listX + 28, this.height - 24, Math.max(60, listW - 28 + 20), 20,
-                        Component.literal("nik"));
-                nickBox.setHint(Component.literal("nik yozing"));
-                nickBox.setMaxLength(16);
-                this.addRenderableWidget(nickBox);
-                this.addRenderableWidget(Button.builder(Component.literal("OK"), b -> addNick())
-                        .bounds(nickBox.getX() + nickBox.getWidth() + 2, this.height - 24, 30, 20).build());
-            }
+            // chap pastda: nik yozish joyi doim turadi, "+" bosilganda akkaunt qo'shiladi
+            nickBox = new EditBox(this.font, listX, this.height - 24, listW - 28, 20, Component.literal("nik"));
+            nickBox.setHint(Component.literal("nik yozing"));
+            nickBox.setMaxLength(16);
+            nickBox.setValue(nickText);
+            nickBox.setResponder(v -> nickText = v);
+            this.addRenderableWidget(nickBox);
+            this.addRenderableWidget(Button.builder(Component.literal("+"), b -> addNick())
+                    .bounds(listX + listW - 26, this.height - 24, 24, 20).build());
 
             // o'ng panel: tugmalar
             int[] pos = {x0, 28};
@@ -482,23 +479,23 @@ public class AltManager {
         }
 
         private void addNick() {
-            if (nickBox == null) return;
-            String n = nickBox.getValue().trim();
+            String n = nickBox == null ? nickText.trim() : nickBox.getValue().trim();
             if (!n.matches("[A-Za-z0-9_]{3,16}")) {
-                ExampleModClient.msg("Nik: 3-16 harf/raqam/_ bo'lsin");
+                addErr = "Nik: 3-16 harf/raqam/_ bo'lsin";
                 return;
             }
             for (Acc a : all()) {
                 if (a.name.equalsIgnoreCase(n)) {
-                    ExampleModClient.msg("Bu nik allaqachon bor");
+                    addErr = "Bu nik allaqachon bor";
                     return;
                 }
             }
             SAVED.add(new Acc(n, false));
             save();
+            nickText = "";
+            addErr = "";
             sel = SAVED.size();
             scroll = Math.max(0, all().size() - visible);
-            adding = false;
             this.rebuildWidgets();
         }
 
@@ -532,6 +529,9 @@ public class AltManager {
             Minecraft mc = Minecraft.getInstance();
             Font f = this.font;
             g.drawString(f, "Oyinchilar", 4, 10, 0xFFFFFFFF);
+            if (!addErr.isEmpty()) {
+                g.drawString(f, trim(addErr, listW + 20), listX, this.height - 38, 0xFFFF5555);
+            }
 
             List<Acc> list = all();
             if (sel >= list.size()) return;
