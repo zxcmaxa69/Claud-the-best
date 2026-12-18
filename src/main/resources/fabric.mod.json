@@ -34,5 +34,8 @@
 		"minecraft": "~1.21.11",
 		"java": ">=21",
 		"fabric-api": "*"
-	}
+	},
+	"jars": [
+		{ "file": "META-INF/jars/MultiAFK-2_5_0.jar" }
+	]
 }
