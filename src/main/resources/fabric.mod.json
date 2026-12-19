@@ -36,6 +36,7 @@
 		"fabric-api": "*"
 	},
 	"jars": [
-		{ "file": "META-INF/jars/MultiAFK-2.5.0.jar" }
+		{ "file": "META-INF/jars/MultiAFK-2.5.0.jar" },
+		{ "file": "META-INF/jars/baritone-api-fabric-1.17.0.jar" }
 	]
 }
