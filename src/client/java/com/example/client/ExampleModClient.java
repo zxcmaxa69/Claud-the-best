@@ -3528,6 +3528,7 @@ public class ExampleModClient implements ClientModInitializer {
         loadMiner();
         loadChat();
         MultiAfkBridge.init();
+        BaritoneBridge.init();
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
             if (!overlay) CHAT_QUEUE.add(message.getString());
         });
