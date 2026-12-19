@@ -1,7 +1,12 @@
 package com.example.client;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.brigadier.arguments.BoolArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.fabric.api.client.screen.v1.Screens;
 import net.minecraft.client.KeyMapping;
@@ -22,6 +27,8 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * MultiAFK Manager (alohida mod, MIT litsenziya) bilan ko'prik:
@@ -45,6 +52,178 @@ public class MultiAfkBridge {
             }
         });
         ClientTickEvents.END_CLIENT_TICK.register(MultiAfkBridge::tick);
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                dispatcher.register(ClientCommandManager.literal("maxaacc")
+                        .then(ClientCommandManager.argument("nik", StringArgumentType.word())
+                                .suggests((ctx, b) -> {
+                                    String pre = b.getRemainingLowerCase();
+                                    for (String n : accountNames()) {
+                                        if (n.toLowerCase().startsWith(pre)) b.suggest(n);
+                                    }
+                                    return b.buildFuture();
+                                })
+                                .then(ClientCommandManager.literal("autotrade")
+                                        .then(ClientCommandManager.argument("holat", BoolArgumentType.bool())
+                                                .executes(c -> {
+                                                    String nik = StringArgumentType.getString(c, "nik");
+                                                    if (BoolArgumentType.getBool(c, "holat")) autoTradeOn(nik);
+                                                    else autoTradeOff(nik);
+                                                    return 1;
+                                                }))))));
+    }
+
+    // ---------- /maxaacc <nik> autotrade true|false ----------
+    // Oyna MultiAFK orqali shu akkauntga o'tadi, AutoTrade ishlaydi, tugagach oyna avvalgi akkauntga qaytadi.
+    private static int phase = 0; // 0 bo'sh, 1 o'tilmoqda, 2 savdo, 3 qaytilmoqda
+    private static String target = null, back = null;
+    private static int pt = 0;
+    private static boolean abort = false;
+
+    private static Object cfgList() throws Exception {
+        Object cfg = Class.forName("dev.multiafk.d").getMethod("a").invoke(null);
+        return cfg.getClass().getField("a").get(cfg);
+    }
+
+    private static String accName(Object acc) throws Exception {
+        Field f = acc.getClass().getDeclaredField("a");
+        f.setAccessible(true);
+        return (String) f.get(acc);
+    }
+
+    static List<String> accountNames() {
+        List<String> out = new ArrayList<>();
+        try {
+            for (Object a : (List<?>) cfgList()) out.add(accName(a));
+        } catch (Throwable e) {
+            // e'tiborsiz
+        }
+        return out;
+    }
+
+    private static Object findAcc(String nik) {
+        try {
+            for (Object a : (List<?>) cfgList()) {
+                if (accName(a).equalsIgnoreCase(nik)) return a;
+            }
+        } catch (Throwable e) {
+            // e'tiborsiz
+        }
+        return null;
+    }
+
+    private static String windowName(Minecraft mc) {
+        try {
+            Method m = Class.forName("dev.multiafk.b").getDeclaredMethod("a", Minecraft.class);
+            m.setAccessible(true);
+            return (String) m.invoke(null, mc);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** Akkauntni shu oynaga o'tkazadi. Xato bo'lsa matn, bo'lmasa null. */
+    private static String play(Minecraft mc, String nik) {
+        try {
+            Object acc = findAcc(nik);
+            if (acc == null) return "Bunday akkaunt MultiAFK'da yo'q: " + nik;
+            Method m = Class.forName("dev.multiafk.b").getDeclaredMethod("c", Minecraft.class, acc.getClass());
+            m.setAccessible(true);
+            return (String) m.invoke(null, mc, acc);
+        } catch (Throwable e) {
+            return "O'tib bo'lmadi: " + e;
+        }
+    }
+
+    private static void autoTradeOn(String nik) {
+        Minecraft mc = Minecraft.getInstance();
+        if (missing()) return;
+        if (phase != 0) {
+            ExampleModClient.msg("Band: avval hozirgi ish tugashini kuting (" + target + ")");
+            return;
+        }
+        if (ExampleModClient.running) {
+            ExampleModClient.msg("AutoTrade allaqachon ishlayapti");
+            return;
+        }
+        if (findAcc(nik) == null) {
+            ExampleModClient.msg("Bunday akkaunt MultiAFK'da yo'q: " + nik);
+            return;
+        }
+        String cur = windowName(mc);
+        abort = false;
+        if (cur != null && cur.equalsIgnoreCase(nik)) {
+            target = cur;
+            back = null;
+            ExampleModClient.start();
+            phase = ExampleModClient.running ? 2 : 0;
+            pt = 0;
+            return;
+        }
+        String err = play(mc, nik);
+        if (err != null) {
+            ExampleModClient.msg(err);
+            return;
+        }
+        target = nik;
+        back = cur;
+        phase = 1;
+        pt = 0;
+        ExampleModClient.msg("[" + nik + "] ga o'tilmoqda, savdo boshlanadi");
+    }
+
+    private static void autoTradeOff(String nik) {
+        if (phase == 0 || target == null || !target.equalsIgnoreCase(nik)) {
+            ExampleModClient.msg("[" + nik + "] uchun ishlayotgan auto trade yo'q");
+            return;
+        }
+        if (phase == 1) {
+            abort = true;
+        } else if (phase == 2 && ExampleModClient.running) {
+            ExampleModClient.stop("buyruq bilan to'xtatildi");
+        }
+    }
+
+    private static void finishReturn(Minecraft mc) {
+        if (back != null) {
+            String e = play(mc, back);
+            if (e != null) ExampleModClient.msg(e);
+            phase = 3;
+        } else {
+            phase = 0;
+        }
+        pt = 0;
+    }
+
+    private static void autoTick(Minecraft mc) {
+        if (phase == 0) return;
+        pt++;
+        String cur = windowName(mc);
+        if (phase == 1) {
+            if (cur != null && cur.equalsIgnoreCase(target) && mc.player != null && mc.level != null && pt > 40) {
+                if (abort) {
+                    finishReturn(mc);
+                    return;
+                }
+                ExampleModClient.start();
+                if (ExampleModClient.running) {
+                    phase = 2;
+                    pt = 0;
+                } else {
+                    ExampleModClient.msg("[" + target + "] auto trade boshlanmadi");
+                    finishReturn(mc);
+                }
+            } else if (pt > 1200) {
+                ExampleModClient.msg("[" + target + "] ga o'tib bo'lmadi");
+                phase = 0;
+            }
+        } else if (phase == 2) {
+            if (!ExampleModClient.running) {
+                ExampleModClient.msg("[" + target + "] auto trade o'chdi");
+                finishReturn(mc);
+            }
+        } else if (phase == 3) {
+            if ((cur != null && cur.equalsIgnoreCase(back)) || pt > 1200) phase = 0;
+        }
     }
 
     // ---------- tugmalarni yashirish ----------
@@ -63,6 +242,11 @@ public class MultiAfkBridge {
 
     // ---------- "I" tugmasini bo'shatish ----------
     private static void tick(Minecraft mc) {
+        try {
+            autoTick(mc);
+        } catch (Throwable e) {
+            phase = 0;
+        }
         if (keyDone || mc.options == null) return;
         keyDone = true;
         try {
@@ -79,8 +263,17 @@ public class MultiAfkBridge {
     }
 
     // ---------- bizning menyudan chaqiriladi ----------
+    private static boolean missing() {
+        if (!FabricLoader.getInstance().isModLoaded("multiafk")) {
+            ExampleModClient.msg("MultiAFK yuklanmagan: jar ichida yo'q (eski jar ishlatilyapti yoki jar to'g'ri joylanmagan)");
+            return true;
+        }
+        return false;
+    }
+
     static void openManager(Screen parent) {
         Minecraft mc = Minecraft.getInstance();
+        if (missing()) return;
         try {
             Class<?> c = Class.forName("dev.multiafk.a.c");
             for (Constructor<?> k : c.getDeclaredConstructors()) {
@@ -101,6 +294,7 @@ public class MultiAfkBridge {
 
     static void goAfk() {
         Minecraft mc = Minecraft.getInstance();
+        if (missing()) return;
         try {
             Class<?> b = Class.forName("dev.multiafk.b");
             Method park = b.getDeclaredMethod("a", Minecraft.class, String.class);
