@@ -518,7 +518,7 @@ public class ExampleModClient implements ClientModInitializer {
     // Ochiq omborni (yoki shulkerni) bo'shatib, comprest/super/ultra ni inventarga oladi
     static int takeAmethyst(Minecraft mc) {
         if (!isContainerScreen(mc)) return 0;
-        AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
+        AbstractContainerMenu menu = curMenu(mc);
         int cs = menu.slots.size() - 36;
         if (cs <= 0) return 0;
         tierScan(mc, menu, cs);
@@ -1264,7 +1264,7 @@ public class ExampleModClient implements ClientModInitializer {
 
     static int takePick(Minecraft mc) {
         if (!isContainerScreen(mc)) return 0;
-        AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
+        AbstractContainerMenu menu = curMenu(mc);
         int cs = menu.slots.size() - 36;
         if (cs <= 0) return 0;
         if (takeWait > 0) {
@@ -1289,7 +1289,7 @@ public class ExampleModClient implements ClientModInitializer {
     // -1: davom, 0: hammasini sig'dira olmadi, 1: hammasi joylandi
     static int depositBlocks(Minecraft mc) {
         if (!isContainerScreen(mc)) return 0;
-        AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
+        AbstractContainerMenu menu = curMenu(mc);
         int cs = menu.slots.size() - 36;
         if (cs <= 0) return 0;
         if (menu.containerId != depMenuId) {
@@ -2371,12 +2371,29 @@ public class ExampleModClient implements ClientModInitializer {
     // Faqat ombor/shulker/villager oynalari "band" hisoblanadi. Chat, inventar (E), ESC va sozlamalar
     // oynalari ochiq tursa ham mod ishlashda davom etadi.
     static boolean screenBlocks(Minecraft mc) {
+        if (bg) return curMenu(mc) != null;
         return mc.screen instanceof AbstractContainerScreen<?>
                 && !(mc.screen instanceof net.minecraft.client.gui.screens.inventory.InventoryScreen);
     }
 
     static boolean isContainerScreen(Minecraft mc) {
+        if (bg) return curMenu(mc) != null && !(curMenu(mc) instanceof MerchantMenu);
         return screenBlocks(mc) && !(mc.screen instanceof MerchantScreen);
+    }
+
+    // Fon rejimi (MultiAFK fon akkaunti): oyna ochilmaydi, shuning uchun menyu o'yinchining o'zidan olinadi
+    static boolean bg = false;
+    static boolean bgRun = false; // fon akkaunt uchun dvigatel ishlayapti (asosiy tick uni o'tkazib yuboradi)
+
+    static AbstractContainerMenu curMenu(Minecraft mc) {
+        if (bg) {
+            if (mc.player != null && mc.player.containerMenu != mc.player.inventoryMenu) {
+                return mc.player.containerMenu;
+            }
+            return null;
+        }
+        if (mc.screen instanceof AbstractContainerScreen<?> s) return s.getMenu();
+        return null;
     }
 
     // ---------- yurish yordamchilari ----------
@@ -2757,7 +2774,7 @@ public class ExampleModClient implements ClientModInitializer {
     // Ochiq oynadan blocklarni olish. -1: davom, 0: block yo'q, 1: block olindi
     static int takeBlocks(Minecraft mc) {
         if (!isContainerScreen(mc)) return 0;
-        AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
+        AbstractContainerMenu menu = curMenu(mc);
         int cs = menu.slots.size() - 36;
         if (cs <= 0) return 0;
         tierScan(mc, menu, cs);
@@ -2856,7 +2873,7 @@ public class ExampleModClient implements ClientModInitializer {
             }
             int r = work(mc);
             if (r == -1) return;
-            AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
+            AbstractContainerMenu menu = curMenu(mc);
             int cs = menu.slots.size() - 36;
             if (r == 1) {
                 mc.player.closeContainer();
@@ -3028,7 +3045,7 @@ public class ExampleModClient implements ClientModInitializer {
                 takeWait--;
                 return;
             }
-            AbstractContainerMenu menu = ((AbstractContainerScreen<?>) mc.screen).getMenu();
+            AbstractContainerMenu menu = curMenu(mc);
             int cs = menu.slots.size() - 36;
             ItemStack carried = menu.getCarried();
 
@@ -3146,8 +3163,13 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
         tickChat(mc);
+        if (!bgRun) engineTick(mc); // fon rejimida dvigatelni MultiAfkBridge boshqaradi
+    }
+
+    // Dvigatel bir tickda: asosiy akkaunt ham, fon akkaunt ham shuni chaqiradi
+    static void engineTick(Minecraft mc) {
         if (!running || mc.player == null || mc.level == null || mc.gameMode == null) return;
-        if (replyPending && chatPause && !mc.player.isFallFlying()) { // javob yozilayotganda joyida turadi
+        if (!bg && replyPending && chatPause && !mc.player.isFallFlying()) { // javob yozilayotganda joyida turadi
             stopKeys(mc);
             return;
         }
@@ -3312,7 +3334,7 @@ public class ExampleModClient implements ClientModInitializer {
 
     // ===== VILLAGERNI OCHISH (silliq qarab, qo'l qimirlab) =====
     static void tickOpen(Minecraft mc) {
-        if (mc.screen instanceof MerchantScreen) {
+        if (curMenu(mc) instanceof MerchantMenu) {
             state = TRADE;
             ti = 0;
             ph = 0;
@@ -3372,12 +3394,11 @@ public class ExampleModClient implements ClientModInitializer {
     }
 
     static void tickTrade(Minecraft mc) {
-        if (!(mc.screen instanceof MerchantScreen screen)) {
+        if (!(curMenu(mc) instanceof MerchantMenu menu)) {
             state = OPEN;
             t = 0;
             return;
         }
-        MerchantMenu menu = screen.getMenu();
         int size = menu.getOffers().size();
         if (size == 0) {
             t++;
