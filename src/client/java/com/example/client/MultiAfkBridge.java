@@ -301,8 +301,13 @@ public class MultiAfkBridge {
             return;
         }
         Object sess = sessionOf(nik);
-        if (sess == null || !parked(sess)) {
-            ExampleModClient.msg("[" + nik + "] fonda ulanmagan (MultiAFK da \"Start in background\" bosing)");
+        if (sess == null) {
+            ExampleModClient.msg("[" + nik + "] MultiAFK da ishga tushirilmagan");
+            return;
+        }
+        if (!parked(sess)) {
+            ExampleModClient.msg("[" + nik + "] oddiy fon rejimida (dunyosiz). Avval uni Play bilan oynada oching, "
+                    + "keyin Go AFK bosing. Shunda u dunyosi bilan saqlanadi");
             return;
         }
         Object holder = holderOf(sess);
