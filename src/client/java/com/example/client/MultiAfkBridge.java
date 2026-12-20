@@ -1,5 +1,10 @@
 package com.example.client;
 
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -20,6 +25,7 @@ import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.item.ItemStack;
 
@@ -27,8 +33,12 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * MultiAFK Manager (alohida mod, MIT litsenziya) bilan ko'prik:
@@ -42,7 +52,47 @@ public class MultiAfkBridge {
 
     private static boolean keyDone = false;
 
+    // Mod Menu ro'yxatida ko'rinmasligi kerak bo'lgan ichki modlar
+    private static final String[] HIDE = {
+            "multiafk", "baritone",
+            "io_netty_netty-codec-socks", "io_netty_netty-handler-proxy", "dev_babbaj_nether-pathfinder"
+    };
+
+    /** config/modmenu.json dagi "hidden_mods" ga ichki modlarni qo'shadi (Mod Menu ularni ko'rsatmaydi). */
+    private static void hideFromModMenu() {
+        try {
+            Path p = FabricLoader.getInstance().getConfigDir().resolve("modmenu.json");
+            JsonObject root = new JsonObject();
+            if (Files.exists(p)) {
+                try {
+                    JsonElement e = JsonParser.parseString(Files.readString(p));
+                    if (e.isJsonObject()) root = e.getAsJsonObject();
+                } catch (Exception ex) {
+                    return; // buzuq fayl: tegmaymiz
+                }
+            }
+            JsonArray arr = root.has("hidden_mods") && root.get("hidden_mods").isJsonArray()
+                    ? root.getAsJsonArray("hidden_mods") : new JsonArray();
+            Set<String> have = new HashSet<>();
+            for (JsonElement e : arr) have.add(e.getAsString());
+            boolean changed = false;
+            for (String id : HIDE) {
+                if (have.add(id)) {
+                    arr.add(id);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                root.add("hidden_mods", arr);
+                Files.writeString(p, new GsonBuilder().setPrettyPrinting().create().toJson(root));
+            }
+        } catch (Throwable e) {
+            // e'tiborsiz
+        }
+    }
+
     static void init() {
+        hideFromModMenu();
         ScreenEvents.AFTER_INIT.register((client, screen, w, h) -> {
             if (screen instanceof TitleScreen || screen instanceof JoinMultiplayerScreen
                     || screen instanceof PauseScreen) {
@@ -68,6 +118,14 @@ public class MultiAfkBridge {
                                                     String nik = StringArgumentType.getString(c, "nik");
                                                     if (BoolArgumentType.getBool(c, "holat")) autoTradeOn(nik);
                                                     else autoTradeOff(nik);
+                                                    return 1;
+                                                })))
+                                .then(ClientCommandManager.literal("bgtrade")
+                                        .then(ClientCommandManager.argument("holat", BoolArgumentType.bool())
+                                                .executes(c -> {
+                                                    String nik = StringArgumentType.getString(c, "nik");
+                                                    if (BoolArgumentType.getBool(c, "holat")) bgOn(nik);
+                                                    else bgOff(nik);
                                                     return 1;
                                                 }))))));
     }
@@ -183,6 +241,168 @@ public class MultiAfkBridge {
         }
     }
 
+    // ---------- /maxaacc <nik> bgtrade true|false (fon rejimi, oyna o'tmaydi) ----------
+    private static boolean bgActive = false, bgStarted = false;
+    private static String bgNik = null;
+    private static Object bgHolder = null;
+    private static String bgEnd = null;
+
+    private static Object sessionOf(String nik) {
+        try {
+            Class<?> bc = Class.forName("dev.multiafk.b");
+            for (Method m : bc.getDeclaredMethods()) {
+                if (Modifier.isStatic(m.getModifiers()) && m.getParameterCount() == 1
+                        && m.getParameterTypes()[0] == String.class
+                        && m.getReturnType().getName().equals("dev.multiafk.e")) {
+                    m.setAccessible(true);
+                    return m.invoke(null, nik);
+                }
+            }
+        } catch (Throwable e) {
+            // e'tiborsiz
+        }
+        return null;
+    }
+
+    private static boolean parked(Object sess) {
+        try {
+            Method m = sess.getClass().getDeclaredMethod("e");
+            m.setAccessible(true);
+            return (Boolean) m.invoke(sess);
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private static Object holderOf(Object sess) {
+        try {
+            for (Field f : sess.getClass().getDeclaredFields()) {
+                if (f.getType().getName().equals("dev.multiafk.i")) {
+                    f.setAccessible(true);
+                    return f.get(sess);
+                }
+            }
+        } catch (Throwable e) {
+            // e'tiborsiz
+        }
+        return null;
+    }
+
+    private static void bgOn(String nik) {
+        Minecraft mc = Minecraft.getInstance();
+        if (missing()) return;
+        if (bgActive || phase != 0 || ExampleModClient.running) {
+            ExampleModClient.msg("Band: avval hozirgi auto trade tugashini kuting");
+            return;
+        }
+        String cur = windowName(mc);
+        if (cur != null && cur.equalsIgnoreCase(nik)) {
+            ExampleModClient.msg("Bu akkaunt hozir oynada. Oddiy autotrade ishlating");
+            return;
+        }
+        Object sess = sessionOf(nik);
+        if (sess == null || !parked(sess)) {
+            ExampleModClient.msg("[" + nik + "] fonda ulanmagan (MultiAFK da \"Start in background\" bosing)");
+            return;
+        }
+        Object holder = holderOf(sess);
+        if (holder == null) {
+            ExampleModClient.msg("[" + nik + "] hali serverga to'liq kirmagan");
+            return;
+        }
+        bgNik = nik;
+        bgHolder = holder;
+        bgStarted = false;
+        bgEnd = null;
+        bgActive = true;
+        ExampleModClient.bgRun = true;
+        ExampleModClient.msg("[" + nik + "] fonda savdo boshlanmoqda");
+    }
+
+    private static void bgOff(String nik) {
+        if (!bgActive || bgNik == null || !bgNik.equalsIgnoreCase(nik)) {
+            ExampleModClient.msg("[" + nik + "] uchun fon savdosi ishlamayapti");
+            return;
+        }
+        if (ExampleModClient.running) ExampleModClient.stop("buyruq bilan to'xtatildi");
+        bgEnd = "to'xtatildi";
+    }
+
+    private static void bgFinish(String why) {
+        if (bgActive) ExampleModClient.msg("[" + bgNik + "] fon auto trade o'chdi (" + why + ")");
+        bgActive = false;
+        bgStarted = false;
+        bgHolder = null;
+        ExampleModClient.bgRun = false;
+        ExampleModClient.bg = false;
+    }
+
+    private static void bgTick(Minecraft mc) throws Exception {
+        if (!bgActive) return;
+        if (bgEnd != null) {
+            bgFinish(bgEnd);
+            return;
+        }
+        String cur = windowName(mc);
+        if (cur != null && cur.equalsIgnoreCase(bgNik)) {
+            if (ExampleModClient.running) ExampleModClient.stop("oynaga o'tdingiz");
+            bgFinish("siz bu akkauntga o'tdingiz");
+            return;
+        }
+        Object sess = sessionOf(bgNik);
+        if (sess == null || !parked(sess)) {
+            if (ExampleModClient.running) ExampleModClient.stop("akkaunt uzildi");
+            bgFinish("akkaunt uzildi");
+            return;
+        }
+        Method swap = null;
+        for (Method m : Class.forName("dev.multiafk.a").getDeclaredMethods()) {
+            Class<?>[] pt = m.getParameterTypes();
+            if (Modifier.isStatic(m.getModifiers()) && pt.length == 2 && pt[1] == Runnable.class
+                    && pt[0].getName().equals("dev.multiafk.i")) {
+                swap = m;
+                break;
+            }
+        }
+        if (swap == null) {
+            bgFinish("MultiAFK versiyasi mos emas");
+            return;
+        }
+        swap.setAccessible(true);
+        swap.invoke(null, bgHolder, (Runnable) () -> bgInside(mc));
+        if (bgEnd != null) bgFinish(bgEnd);
+    }
+
+    /** MultiAFK'ning swap'i ichida chaqiriladi: mc.player/level/gameMode fon akkauntniki. */
+    private static void bgInside(Minecraft mc) {
+        LocalPlayer p = mc.player;
+        if (p == null || mc.level == null || mc.gameMode == null) return;
+        Entity prevCam = mc.getCameraEntity();
+        mc.setCameraEntity(p);
+        ExampleModClient.bg = true;
+        try {
+            if (!bgStarted) {
+                bgStarted = true;
+                ExampleModClient.start();
+                if (!ExampleModClient.running) bgEnd = "boshlanmadi";
+            } else if (!ExampleModClient.running) {
+                bgEnd = "tugadi";
+            } else {
+                mc.gameRenderer.pick(1.0f);
+                ExampleModClient.engineTick(mc);
+            }
+            p.tick();
+            mc.gameMode.tick();
+        } catch (Throwable e) {
+            if (ExampleModClient.running) ExampleModClient.stop("xato");
+            bgEnd = "xato: " + e;
+        } finally {
+            ExampleModClient.bg = false;
+            mc.setCameraEntity(prevCam);
+            KeyMapping.setAll();
+        }
+    }
+
     private static void finishReturn(Minecraft mc) {
         if (back != null) {
             String e = play(mc, back);
@@ -246,6 +466,11 @@ public class MultiAfkBridge {
             autoTick(mc);
         } catch (Throwable e) {
             phase = 0;
+        }
+        try {
+            bgTick(mc);
+        } catch (Throwable e) {
+            bgFinish("xato: " + e);
         }
         if (keyDone || mc.options == null) return;
         keyDone = true;
