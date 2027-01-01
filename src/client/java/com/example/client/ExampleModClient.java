@@ -791,7 +791,7 @@ public class ExampleModClient implements ClientModInitializer {
     static BlockPos mineTarget = null;
     static Set<Long> mineBad = new HashSet<>();
     static int brokenSinceLoot = 0;              // yerdagi bloklarni olishdan beri nechta nishon qazildi
-    static final int LOOT_EVERY = 4;             // har 4 ta blok qazilgach, tushganlarini yig'amiz
+    static final int LOOT_EVERY = 8;             // har 8 ta blok qazilgach, tushganlarini yig'amiz
     static Set<Long> badObs = new HashSet<>();   // sindirib bo'lmaydigan yoki juda uzoq sinadigan to'siq bloklar
     static boolean lootDig = false;              // yerdagi blok devor ortida qolgan: devorni qazib boramiz
     static int lootDigTicks = 0;
@@ -1566,6 +1566,24 @@ public class ExampleModClient implements ClientModInitializer {
         return Math.abs(dyaw) < 2.5f && Math.abs(dp) < 2.5f;
     }
 
+    // Mine uchun tezroq qarash (jitter yo'q): keyingi blokka tez burilib, vaqt yo'qotmaydi
+    static boolean lookFast(Minecraft mc, double x, double y, double z) {
+        Vec3 eye = mc.player.getEyePosition();
+        double dx = x - eye.x;
+        double dy = y - eye.y;
+        double dz = z - eye.z;
+        double hd = Math.sqrt(dx * dx + dz * dz);
+        float ty = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        float tp = (float) (-Math.toDegrees(Math.atan2(dy, hd)));
+        float dyaw = Mth.wrapDegrees(ty - mc.player.getYRot());
+        float dp = tp - mc.player.getXRot();
+        float sy = Math.max(2.0f, Math.min(34f, Math.abs(dyaw) * 0.55f));
+        float sp = Math.max(2.0f, Math.min(24f, Math.abs(dp) * 0.55f));
+        mc.player.setYRot(mc.player.getYRot() + Math.signum(dyaw) * Math.min(Math.abs(dyaw), sy));
+        mc.player.setXRot(mc.player.getXRot() + Math.signum(dp) * Math.min(Math.abs(dp), sp));
+        return Math.abs(dyaw) < 3.0f && Math.abs(dp) < 3.0f;
+    }
+
     // Oldimizda bir blokli pog'ona bo'lsa true (sakrab chiqsa bo'ladi)
     static boolean needStepUp(Minecraft mc) {
         LocalPlayer p = mc.player;
@@ -1726,7 +1744,7 @@ public class ExampleModClient implements ClientModInitializer {
             }
         }
 
-        boolean aimed = lookSmooth(mc, gx, gy, gz);
+        boolean aimed = lookFast(mc, gx, gy, gz);
         Vec3 eye = p.getEyePosition();
         double dh = Math.sqrt((gx - eye.x) * (gx - eye.x) + (gz - eye.z) * (gz - eye.z));
         double d3 = Math.sqrt(dh * dh + (gy - eye.y) * (gy - eye.y));
@@ -1782,7 +1800,8 @@ public class ExampleModClient implements ClientModInitializer {
                     p.swing(InteractionHand.MAIN_HAND);
                 }
                 breaking = true;
-                if (eye.distanceTo(Vec3.atCenterOf(hp)) <= (isTarget ? 3.0 : 1.9)) forward = false;
+                // nishon blokni qazib turgan paytda ham oldinga yuramiz (faqat juda yaqin bo'lsa to'xtaymiz)
+                if (eye.distanceTo(Vec3.atCenterOf(hp)) <= (isTarget ? 1.4 : 1.9)) forward = false;
             }
         }
 
@@ -1883,7 +1902,7 @@ public class ExampleModClient implements ClientModInitializer {
             forward = false;
             mineLootTicks += 4;
         }
-        if (!lootOnly && dh < 1.2) forward = false;
+        if (!lootOnly && dh < 0.7) forward = false;
         mc.options.keyUp.setDown(forward);
         mc.options.keySprint.setDown(forward && d3 > 7.0);
         mc.options.keyJump.setDown(forward && p.horizontalCollision && p.onGround() && needStepUp(mc));
@@ -2370,30 +2389,45 @@ public class ExampleModClient implements ClientModInitializer {
 
     // Faqat ombor/shulker/villager oynalari "band" hisoblanadi. Chat, inventar (E), ESC va sozlamalar
     // oynalari ochiq tursa ham mod ishlashda davom etadi.
+    // Ochiq ombor/savdo menyusi bormi (oyna ko'rinib turgan bo'lsa ham, yashirilgan bo'lsa ham)
     static boolean screenBlocks(Minecraft mc) {
-        if (bg) return curMenu(mc) != null;
-        return mc.screen instanceof AbstractContainerScreen<?>
-                && !(mc.screen instanceof net.minecraft.client.gui.screens.inventory.InventoryScreen);
+        AbstractContainerMenu m = curMenu(mc);
+        return m != null && mc.player != null && m != mc.player.inventoryMenu;
     }
 
     static boolean isContainerScreen(Minecraft mc) {
-        if (bg) return curMenu(mc) != null && !(curMenu(mc) instanceof MerchantMenu);
-        return screenBlocks(mc) && !(mc.screen instanceof MerchantScreen);
+        return screenBlocks(mc) && !(curMenu(mc) instanceof MerchantMenu);
     }
 
-    // Fon rejimi (MultiAFK fon akkaunti): oyna ochilmaydi, shuning uchun menyu o'yinchining o'zidan olinadi
+    // Fon rejimi (MultiAFK fon akkaunti) va ESC/chat ochiq paytida oyna ko'rsatilmaydi:
+    // menyu o'yinchining o'zidan (containerMenu) olinadi
     static boolean bg = false;
     static boolean bgRun = false; // fon akkaunt uchun dvigatel ishlayapti (asosiy tick uni o'tkazib yuboradi)
 
     static AbstractContainerMenu curMenu(Minecraft mc) {
-        if (bg) {
-            if (mc.player != null && mc.player.containerMenu != mc.player.inventoryMenu) {
-                return mc.player.containerMenu;
-            }
-            return null;
+        if (!bg && mc.screen instanceof AbstractContainerScreen<?> s) return s.getMenu();
+        if (mc.player != null && mc.player.containerMenu != mc.player.inventoryMenu) {
+            return mc.player.containerMenu;
         }
-        if (mc.screen instanceof AbstractContainerScreen<?> s) return s.getMenu();
         return null;
+    }
+
+    // Dvigatel tick ichidami (foydalanuvchi bosgan tugmalar bu vaqtda ishlamaydi)
+    static boolean inEngine = false;
+
+    /**
+     * Mixin chaqiradi (Minecraft.setScreen boshida). true = oyna almashtirilmasin.
+     * Foydalanuvchi ESC/chat/menyuda bo'lsa: dvigatel ochgan ombor/savdo oynasi ochilmaydi
+     * va dvigatel o'z closeContainer() i bilan ularni yopib yubormaydi.
+     */
+    public static boolean holdScreen(net.minecraft.client.gui.screens.Screen next) {
+        if (!running) return false;
+        Minecraft mc = Minecraft.getInstance();
+        net.minecraft.client.gui.screens.Screen cur = mc.screen;
+        if (cur == null || cur instanceof AbstractContainerScreen<?>) return false;
+        if (next == null) return inEngine;
+        return next instanceof AbstractContainerScreen<?>
+                && !(next instanceof net.minecraft.client.gui.screens.inventory.InventoryScreen);
     }
 
     // ---------- yurish yordamchilari ----------
@@ -3163,7 +3197,14 @@ public class ExampleModClient implements ClientModInitializer {
             return;
         }
         tickChat(mc);
-        if (!bgRun) engineTick(mc); // fon rejimida dvigatelni MultiAfkBridge boshqaradi
+        if (!bgRun) { // fon rejimi hozir ishlatilmaydi
+            inEngine = true;
+            try {
+                engineTick(mc);
+            } finally {
+                inEngine = false;
+            }
+        }
     }
 
     // Dvigatel bir tickda: asosiy akkaunt ham, fon akkaunt ham shuni chaqiradi
@@ -3548,8 +3589,6 @@ public class ExampleModClient implements ClientModInitializer {
         loadJunk();
         loadMiner();
         loadChat();
-        MultiAfkBridge.init();
-        BaritoneBridge.init();
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
             if (!overlay) CHAT_QUEUE.add(message.getString());
         });
@@ -3755,14 +3794,6 @@ public class ExampleModClient implements ClientModInitializer {
                 saveMiner();
                 this.rebuildWidgets();
             }).bounds(4, 28, 74, 18).build());
-            this.addRenderableWidget(Button.builder(Component.literal("Akk"), btn -> {
-                saveBoxes();
-                MultiAfkBridge.openManager(this);
-            }).bounds(4, 50, 74, 18).build());
-            this.addRenderableWidget(Button.builder(Component.literal("Go AFK"), btn -> {
-                saveBoxes();
-                MultiAfkBridge.goAfk();
-            }).bounds(4, 72, 74, 18).build());
             // Muallif: bosilganda Telegram havolasi nusxalanadi (o'zi ochilib ketmaydi)
             this.addRenderableWidget(Button.builder(Component.literal("Telegram"), btn -> {
                 Minecraft.getInstance().keyboardHandler.setClipboard("https://t.me/ZXC_MAXA");
